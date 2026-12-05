@@ -1,1 +1,162 @@
-# HT2026_3dRecon_GroupF
+# HT2026_3dRecon_GroupF — Room Splat Editor
+
+Upload a short video of a room. The app reconstructs it as 3D Gaussian splats using **VGGT-Ω**
+and **gsplat**. You click an object (a vase, a chair…) in a frame, **SAM 2.1-tiny** segments it, and
+the app lifts it out of the room as its own splat that you can move, rotate, scale and duplicate.
+
+```
+video ─► key frames ─► VGGT-Ω (cameras + depth) ─► per-pixel point cloud ─► gsplat optimisation ─► room.ply
+                                                                                         │
+click ─► SAM2 (preview on 1 frame) ─► SAM2 video propagation (masks in all frames) ──────┤
+                                                                                         ▼
+                                           multi-view voting + depth test ─► object.ply + scene.ply (with hole)
+                                                                                         │
+                                         three.js + Spark viewer, TransformControls gizmo ◄┘
+```
+
+## Layout
+
+| Path | What |
+|---|---|
+| `backend/pipeline/frames.py` | sample the sharpest frame in each time window of the video |
+| `backend/pipeline/reconstruct.py` | VGGT-Ω (or VGGT fallback) → cameras, depth, confidence |
+| `backend/pipeline/train_splat.py` | initialise Gaussians from VGGT's points, optimise with gsplat (CUDA) |
+| `backend/pipeline/opensplat.py` | alternative trainer for Apple Silicon: exports to nerfstudio format, runs OpenSplat (Metal) |
+| `backend/pipeline/device.py` | picks the device (CUDA → MPS → CPU) and the splat trainer |
+| `backend/pipeline/segment.py` | SAM 2.1-tiny preview + video propagation |
+| `backend/pipeline/lift.py` | 2D masks → set of Gaussians (multi-view voting, depth test) |
+| `backend/pipeline/jobs.py` | stages that operate on a job folder |
+| `backend/server.py` | FastAPI server, one GPU worker thread |
+| `frontend/` | static web viewer (three.js + Spark from CDN, no build step) |
+| `scripts/run_pipeline.py` | same pipeline from the command line |
+
+## Setup (Linux, NVIDIA GPU with ≥ 8 GB, tested target: RTX 3070 Ti 8 GB)
+
+```bash
+conda create -n splat python=3.11 -y && conda activate splat
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+pip install -r backend/requirements.txt
+
+# Original VGGT: open weights, downloaded automatically on first run. This is the default
+# whenever no VGGT-Omega checkpoint is configured.
+pip install git+https://github.com/facebookresearch/vggt.git
+
+# Optional: VGGT-Omega (gated, approved by hand). Request access at huggingface.co/facebook/VGGT-Omega
+# with a Hugging Face account. Once approved:
+git clone https://github.com/facebookresearch/vggt-omega.git ../vggt-omega
+pip install -r ../vggt-omega/requirements.txt && pip install -e ../vggt-omega
+hf auth login     # paste a read token from huggingface.co/settings/tokens
+hf download facebook/VGGT-Omega vggt_omega_1b_512.pt --local-dir checkpoints
+export VGGT_OMEGA_CKPT=$PWD/checkpoints/vggt_omega_1b_512.pt
+```
+
+`gsplat` compiles its CUDA kernels the first time it runs, so you need a CUDA toolkit (`nvcc`) that matches your PyTorch build.
+
+## Run
+
+```bash
+cd backend
+uvicorn server:app --host 0.0.0.0 --port 8000     # RECON_BACKEND=vggt to use the fallback
+# open http://localhost:8000
+```
+
+Or headless:
+
+```bash
+python scripts/run_pipeline.py build --input room.mp4 --job data/jobs/test
+python scripts/run_pipeline.py extract --job data/jobs/test --frame 0 --point 210 300
+```
+
+## Setup on a Mac (Apple Silicon, e.g. M3 with 24 GB)
+
+The app runs on a Mac, but one part has to change. gsplat (the splat trainer above) only works on NVIDIA
+GPUs, so on a Mac the app uses **[OpenSplat](https://github.com/pierotofy/OpenSplat)**, which trains
+splats on the Apple GPU through Metal. VGGT, VGGT-Ω and SAM2 run on the Apple GPU via PyTorch's `mps`
+backend. Everything is picked automatically:
+
+| Stage | NVIDIA (Linux) | Mac (Apple Silicon) |
+|---|---|---|
+| VGGT / VGGT-Ω | CUDA, bf16 backbone | MPS, fp32 |
+| Splat training | gsplat | OpenSplat (Metal), or none (see below) |
+| SAM 2.1-tiny | CUDA, bf16 | MPS, fp32 |
+| Mask → Gaussians | GPU, depth rendered from splats | CPU, VGGT depth maps |
+
+Expect it to be slower than on an RTX 3070 Ti, especially training. 24 GB of unified memory
+holds more frames than an 8 GB card, but macOS lets the GPU use only part of it, so start with
+**16–20 frames**.
+
+### 1. Python environment
+
+```bash
+xcode-select --install                      # compilers + Metal tools (needed for OpenSplat too)
+brew install cmake opencv libomp
+
+conda create -n splat python=3.11 -y && conda activate splat
+pip install torch torchvision               # the default macOS wheels include MPS support
+pip install numpy pillow opencv-python plyfile huggingface_hub tqdm fastapi "uvicorn[standard]" python-multipart
+SAM2_BUILD_CUDA=0 pip install git+https://github.com/facebookresearch/sam2.git
+pip install git+https://github.com/facebookresearch/vggt.git
+# (do NOT install gsplat on the Mac, it needs CUDA)
+# VGGT-Omega: same steps as in the Linux section, if you have access.
+```
+
+Check that the GPU is visible: `python -c "import torch; print(torch.backends.mps.is_available())"` should print `True`.
+
+### 2. Build OpenSplat (Metal)
+
+OpenSplat links against libtorch. The simplest way is to reuse the PyTorch you just installed:
+
+```bash
+# Metal compiler: if `xcrun -sdk macosx metal --version` fails, install Xcode from the App Store, then:
+#   sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer
+#   xcodebuild -downloadComponent MetalToolchain
+
+git clone https://github.com/pierotofy/OpenSplat ../OpenSplat
+cd ../OpenSplat && mkdir build && cd build
+cmake -DCMAKE_PREFIX_PATH="$(python -c 'import torch; print(torch.utils.cmake_prefix_path)')" ..
+make -j$(sysctl -n hw.logicalcpu)
+export OPENSPLAT_BIN=$PWD/opensplat         # add this line to ~/.zshrc
+cd -
+```
+
+When OpenSplat runs it should print `Using MPS`. If it builds without the Metal compiler it falls
+back to the CPU, which is very slow. Known macOS issues: a *"libc10.dylib cannot be opened"* prompt
+(allow it under System Settings → Privacy & Security), or *"Library not loaded: @rpath/libomp.dylib"*
+(run `brew link libomp --force`).
+
+### 3. Run
+
+Same commands as above (`uvicorn server:app ...` or `scripts/run_pipeline.py`). The trainer is chosen like this:
+
+- `SPLAT_TRAINER=opensplat`: used automatically when no CUDA GPU is present and OpenSplat is found
+  (`OPENSPLAT_BIN` or `opensplat` on `PATH`).
+- `SPLAT_TRAINER=none`: no training. Each confident VGGT pixel becomes a splat. It runs in seconds and needs
+  nothing extra, so it's good for trying the app out, but it looks noisy away from the input viewpoints.
+  This is the automatic fallback when OpenSplat isn't installed.
+
+With the command-line script, use `--trainer opensplat|none|gsplat` instead of the environment variable.
+
+## Capture tips
+
+- 10–30 s video, move slowly **around** the object you want to lift (that's how its back gets captured).
+- Good lighting, no motion blur, avoid people or pets moving through the frame.
+- 16–24 frames is a good fit for 8 GB.
+
+## Fitting in 8 GB
+
+- Stages run **one at a time** and each frees the GPU before the next starts (VGGT ≈ 6–8 GB peak,
+  gsplat ≈ 2–4 GB, SAM2-tiny < 1 GB).
+- VGGT-Ω's aggregator is cast to **bf16 on the CPU** before moving to the GPU, so its weights take ~2.3 GB instead of 4.6 GB.
+  The official README reports ~7.8 GB for 25 frames at fp32 on an A100. With bf16, 20–24 frames should fit.
+  If you run out of memory, lower the frame count.
+- Close other GPU-heavy apps (browsers use VRAM too).
+
+## Known limitations / next steps
+
+- **Hole behind a moved object.** Anything never seen behind the object is empty. Next step:
+  inpaint the masked region in each frame (e.g. LaMa) and fine-tune the background splats on it.
+- **Partial objects.** The object only has the sides the video saw. Stretch goal: complete it with an
+  image-to-3D model (TRELLIS / Hunyuan3D / SF3D) and align the result to the extracted splats.
+- **No pose refinement.** Cameras come straight from VGGT-Ω. gsplat's pose optimisation could be added.
+- Training runs at the model's resolution (~512 px). Rescaling the intrinsics to the full-resolution frames would sharpen the result.
+- VGGT-Ω is released under a **noncommercial research licence**, which is fine for coursework.

@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Room Splat Editor</title>
+  <link rel="stylesheet" href="style.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/",
+        "@sparkjsdev/spark": "https://sparkjs.dev/releases/spark/2.4.0/spark.module.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <aside id="sidebar">
+    <h1>Room Splat Editor</h1>
+
+    <section id="upload-section">
+      <h2>1. Capture</h2>
+      <p class="hint">Upload a short video (10–30 s) slowly walking around the room, or several photos.</p>
+      <form id="upload-form">
+        <input type="file" id="files" accept="video/*,image/*" multiple required />
+        <label>Frames <span id="nf-val">20</span>
+          <input type="range" id="num-frames" min="8" max="32" value="20" />
+        </label>
+        <label>Training iterations
+          <select id="iterations">
+            <option value="3000">3000 (fast preview)</option>
+            <option value="7000" selected>7000</option>
+            <option value="15000">15000 (best)</option>
+          </select>
+        </label>
+        <button type="submit">Reconstruct</button>
+      </form>
+      <div id="status" class="hidden">
+        <div id="status-text"></div>
+        <div class="bar"><div id="status-bar"></div></div>
+      </div>
+    </section>
+
+    <section id="select-section" class="hidden">
+      <h2>2. Pick an object</h2>
+      <p class="hint">Click the object in a frame. <b>Shift+click</b> or right-click marks background.</p>
+      <div id="frame-view">
+        <img id="frame-img" alt="" />
+        <img id="mask-img" alt="" />
+        <canvas id="click-canvas"></canvas>
+      </div>
+      <div id="frame-strip"></div>
+      <div class="row">
+        <button id="clear-btn" class="secondary">Clear clicks</button>
+        <button id="extract-btn" disabled>Extract object</button>
+      </div>
+    </section>
+
+    <section id="objects-section" class="hidden">
+      <h2>3. Arrange</h2>
+      <p class="hint">Click an object in 3D or in the list. <b>W</b> move · <b>E</b> rotate · <b>R</b> scale · <b>Esc</b> deselect</p>
+      <ul id="object-list"></ul>
+    </section>
+  </aside>
+
+  <main id="viewer">
+    <div id="toolbar" class="hidden">
+      <button data-mode="translate" class="active">Move (W)</button>
+      <button data-mode="rotate">Rotate (E)</button>
+      <button data-mode="scale">Scale (R)</button>
+      <span class="sep"></span>
+      <button id="toggle-scene">Hide room</button>
+      <button id="reset-view">Reset view</button>
+    </div>
+    <div id="empty-hint">Upload a capture to build your room in 3D.</div>
+  </main>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

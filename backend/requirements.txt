@@ -1,0 +1,23 @@
+# --- Core (install PyTorch first, matching your CUDA version) ---
+# pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+numpy
+pillow
+opencv-python
+plyfile
+huggingface_hub
+tqdm
+
+# --- Gaussian splatting (needs CUDA toolkit; builds kernels on first use) ---
+gsplat>=1.4
+
+# --- Segmentation: SAM 2.1 (we use the tiny model) ---
+git+https://github.com/facebookresearch/sam2.git
+
+# --- Server ---
+fastapi
+uvicorn[standard]
+python-multipart
+
+# --- Reconstruction backends (install separately, see README) ---
+# VGGT-Omega:  git clone https://github.com/facebookresearch/vggt-omega && pip install -e vggt-omega
+# VGGT (fallback): pip install git+https://github.com/facebookresearch/vggt.git
