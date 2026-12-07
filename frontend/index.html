@@ -39,12 +39,13 @@
       <div id="status" class="hidden">
         <div id="status-text"></div>
         <div class="bar"><div id="status-bar"></div></div>
+        <button id="cancel-btn" class="secondary hidden">Cancel</button>
       </div>
     </section>
 
     <section id="select-section" class="hidden">
       <h2>2. Pick an object</h2>
-      <p class="hint">Click the object in a frame. <b>Shift+click</b> or right-click marks background.</p>
+      <p class="hint">All frames form one 3D scene; pick whichever frame shows the object best. Click the object in it. <b>Shift+click</b> or right-click marks background.</p>
       <div id="frame-view">
         <img id="frame-img" alt="" />
         <img id="mask-img" alt="" />
@@ -71,7 +72,7 @@
       <button data-mode="scale">Scale (R)</button>
       <span class="sep"></span>
       <button id="toggle-scene">Hide room</button>
-      <button id="reset-view">Reset view</button>
+      <button id="reset-view" title="Jump to the viewpoint of the selected frame">View from frame</button>
     </div>
     <div id="empty-hint">Upload a capture to build your room in 3D.</div>
   </main>

@@ -35,7 +35,10 @@ click ─► SAM2 (preview on 1 frame) ─► SAM2 video propagation (masks in a
 ```bash
 conda create -n splat python=3.11 -y && conda activate splat
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
-pip install -r backend/requirements.txt
+# --no-build-isolation: build SAM2 against the torch above. Without it, pip downloads a second full
+# torch + CUDA (~2.5 GB) into a temporary build env. SAM2_BUILD_CUDA=0 skips its optional CUDA extension.
+# Note: `pip install sam2` (PyPI) is an old upload. Always install from the GitHub URL in requirements.txt.
+SAM2_BUILD_CUDA=0 pip install --no-build-isolation -r backend/requirements.txt
 
 # Original VGGT: open weights, downloaded automatically on first run. This is the default
 # whenever no VGGT-Omega checkpoint is configured.
@@ -51,6 +54,18 @@ export VGGT_OMEGA_CKPT=$PWD/checkpoints/vggt_omega_1b_512.pt
 ```
 
 `gsplat` compiles its CUDA kernels the first time it runs, so you need a CUDA toolkit (`nvcc`) that matches your PyTorch build.
+Each parallel compiler process can use 2–3 GB of RAM, and by default the build starts one per CPU thread,
+which can **freeze a 16 GB machine**. The pipeline caps this (`MAX_JOBS` ≈ RAM / 5 GB), but it's best to
+compile once up front, before starting the server:
+
+```bash
+MAX_JOBS=3 TORCH_CUDA_ARCH_LIST=8.6 python -c "from gsplat.cuda._backend import _C"   # 8.6 = RTX 30xx
+```
+
+With a conda-installed CUDA toolkit, the C++ part of the build can fail with `cuda_runtime.h: No such file`.
+The pipeline handles this by adding `$CONDA_PREFIX/targets/x86_64-linux/include` to `CPATH`. If you compile by hand
+as shown above, `export CPATH=$CONDA_PREFIX/targets/x86_64-linux/include` first.
+If a build is ever interrupted, delete `~/.cache/torch_extensions/*/gsplat_cuda` before retrying (a leftover lock file makes the next build hang).
 
 ## Run
 
@@ -94,7 +109,7 @@ brew install cmake opencv libomp
 conda create -n splat python=3.11 -y && conda activate splat
 pip install torch torchvision               # the default macOS wheels include MPS support
 pip install numpy pillow opencv-python plyfile huggingface_hub tqdm fastapi "uvicorn[standard]" python-multipart
-SAM2_BUILD_CUDA=0 pip install git+https://github.com/facebookresearch/sam2.git
+SAM2_BUILD_CUDA=0 pip install --no-build-isolation git+https://github.com/facebookresearch/sam2.git
 pip install git+https://github.com/facebookresearch/vggt.git
 # (do NOT install gsplat on the Mac, it needs CUDA)
 # VGGT-Omega: same steps as in the Linux section, if you have access.

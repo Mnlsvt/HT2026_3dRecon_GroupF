@@ -120,12 +120,27 @@ def render(params, viewmat, K, W, H, sh_degree, render_mode="RGB"):
 # ----------------------------------------------------------------------------- training
 
 def train(recon: Recon, iterations: int = 7000, sh_degree: int = 3, max_init_points: int = 300_000,
-          progress: Callable[[float, str], None] | None = None, device: str = "cuda") -> Gaussians:
+          progress: Callable[[float, str], None] | None = None, device: str = "cuda",
+          targets: tuple[np.ndarray, np.ndarray] | None = None) -> Gaussians:
+    """targets: optional (images (S,H,W,3) uint8, intrinsics (S,3,3)) at a higher resolution than the
+    model's frames (see reconstruct.hires_targets). Initialisation still uses VGGT's points."""
     from gsplat.strategy import DefaultStrategy
 
-    S, H, W = recon.depth.shape
-    gt = torch.from_numpy(recon.images).float().div(255).to(device)  # S, H, W, 3
+    if progress:
+        progress(0.0, "loading gsplat CUDA kernels (the very first run compiles them: ~30 min, once)")
+    from gsplat.cuda._backend import _C  # noqa: F401  (triggers the one-time build here, not mid-loop)
+    if progress:
+        progress(0.0, "kernels ready, starting optimisation")
+
     viewmats, Ks = cameras_to_torch(recon, device)
+    images = recon.images
+    if targets is not None:
+        images = targets[0]
+        Ks = torch.from_numpy(targets[1]).to(device)
+    S, H, W = images.shape[:3]
+    gt = torch.from_numpy(images).float().div(255).to(device)  # S, H, W, 3
+    if progress:
+        progress(0.0, f"training at {W}x{H}")
     scale = scene_scale(recon)
 
     params = to_params(init_from_recon(recon, max_init_points, sh_degree=sh_degree), device)

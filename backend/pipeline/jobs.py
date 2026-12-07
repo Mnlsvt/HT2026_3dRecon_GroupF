@@ -16,6 +16,7 @@ data/jobs/<id>/
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 from typing import Callable
@@ -26,7 +27,7 @@ from . import segment
 from .frames import IMAGE_EXTS, VIDEO_EXTS, collect_images, extract_video_frames
 from .gaussians import load_ply, save_ply
 from .lift import select_gaussians
-from .reconstruct import Recon, reconstruct
+from .reconstruct import Recon, hires_targets, reconstruct
 from .device import get_device, pick_trainer
 from .train_splat import feed_forward_splats, train
 
@@ -47,7 +48,10 @@ def build_scene(job: Path, num_frames: int = 20, backend: str = "omega", checkpo
     else:
         frames = collect_images(images[:num_frames], job / "frames")
 
-    progress("reconstruct", 0.0, f"running {backend} on {len(frames)} frames ({get_device()})")
+    if backend == "omega" and not Path(checkpoint or os.environ.get("VGGT_OMEGA_CKPT") or "/nonexistent").exists():
+        backend = "vggt"  # same fallback reconstruct() applies; keep the status message truthful
+    label = {"omega": "VGGT-Omega", "vggt": "VGGT-1B"}.get(backend, backend)
+    progress("reconstruct", 0.0, f"running {label} on {len(frames)} frames ({get_device()})")
     t = time.time()
     recon = reconstruct(frames, job, backend=backend, checkpoint=checkpoint)
     progress("reconstruct", 1.0, f"done in {time.time() - t:.1f}s")
@@ -55,11 +59,15 @@ def build_scene(job: Path, num_frames: int = 20, backend: str = "omega", checkpo
     trainer = trainer or pick_trainer()
     train_progress = lambda f, msg: progress("train", f, msg)
     progress("train", 0.0, f"optimising Gaussians with {trainer}")
+    # Train on the full-resolution key frames (default 1024 px; TRAIN_MAX_SIDE=0 keeps model resolution)
+    max_side = int(os.environ.get("TRAIN_MAX_SIDE", "1024"))
+    targets = hires_targets(recon, frames, max_side) if max_side > 0 and trainer != "none" else None
     if trainer == "gsplat":
-        g = train(recon, iterations=iterations, progress=train_progress)
+        g = train(recon, iterations=iterations, progress=train_progress, targets=targets)
     elif trainer == "opensplat":
         from .opensplat import train_opensplat
-        g = train_opensplat(recon, job / "frames_proc", job, iterations=iterations, progress=train_progress)
+        g = train_opensplat(recon, job / "frames_proc", job, iterations=iterations,
+                            progress=train_progress, targets=targets)
     elif trainer == "none":
         g = feed_forward_splats(recon)
     else:

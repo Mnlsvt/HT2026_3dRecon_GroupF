@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Callable
 
 import numpy as np
+from PIL import Image
 from plyfile import PlyData, PlyElement
 
 from .device import opensplat_binary
@@ -26,18 +27,29 @@ from .train_splat import init_from_recon
 OPENCV_TO_OPENGL = np.diag([1.0, -1.0, -1.0, 1.0]).astype(np.float32)
 
 
-def export_nerfstudio(recon: Recon, frames_dir: Path, project: Path, max_points: int = 300_000) -> None:
-    """Write project/{images/, transforms.json, points.ply} in the layout OpenSplat reads."""
+def export_nerfstudio(recon: Recon, frames_dir: Path, project: Path, max_points: int = 300_000,
+                      targets: tuple[np.ndarray, np.ndarray] | None = None) -> None:
+    """Write project/{images/, transforms.json, points.ply} in the layout OpenSplat reads.
+
+    targets: optional higher-resolution (images, intrinsics) to train on instead of the model frames.
+    """
     if project.exists():
         shutil.rmtree(project)
     (project / "images").mkdir(parents=True)
     S, H, W = recon.depth.shape
+    Ks = recon.intrinsics
+    if targets is not None:
+        H, W = targets[0].shape[1:3]
+        Ks = targets[1]
     c2w = recon.cam_to_world()
     frames = []
     for s in range(S):
         name = f"{s:05d}.jpg"
-        shutil.copy(frames_dir / name, project / "images" / name)
-        K = recon.intrinsics[s]
+        if targets is not None:
+            Image.fromarray(targets[0][s]).save(project / "images" / name, quality=95)
+        else:
+            shutil.copy(frames_dir / name, project / "images" / name)
+        K = Ks[s]
         frames.append({
             "file_path": f"images/{name}",
             "transform_matrix": (c2w[s] @ OPENCV_TO_OPENGL).tolist(),  # nerfstudio uses OpenGL axes
@@ -60,13 +72,14 @@ def export_nerfstudio(recon: Recon, frames_dir: Path, project: Path, max_points:
 
 
 def train_opensplat(recon: Recon, frames_dir: Path, work: Path, iterations: int = 7000,
-                    progress: Callable[[float, str], None] | None = None) -> Gaussians:
+                    progress: Callable[[float, str], None] | None = None,
+                    targets: tuple[np.ndarray, np.ndarray] | None = None) -> Gaussians:
     binary = opensplat_binary()
     if not binary:
         raise FileNotFoundError("OpenSplat binary not found: put `opensplat` on PATH or set OPENSPLAT_BIN")
     project = work / "opensplat_project"
     out = work / "opensplat_out.ply"
-    export_nerfstudio(recon, frames_dir, project)
+    export_nerfstudio(recon, frames_dir, project, targets=targets)
 
     cmd = [binary, str(project), "-n", str(iterations), "-o", str(out)]
     print("[opensplat]", " ".join(cmd), flush=True)

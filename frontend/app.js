@@ -57,6 +57,70 @@ const state = {
 
 const OPENCV_TO_GL = new THREE.Matrix4().makeScale(1, -1, -1);
 
+// VGGT's world axes follow its first camera, which can be tilted or (for portrait video, which we
+// feed it sideways) rolled 90°. OrbitControls keeps +Y as "up", so rotate the scene so that the true
+// up direction becomes +Y. People rarely roll the phone, so the camera *right* vectors lie roughly in
+// the horizontal plane: start from the cameras' average up and remove every component along a
+// direction the right vectors actually span. Well-spread captures give the normal of the
+// right-vector plane (level horizon even when looking down). Degenerate ones (single photo, pure
+// slide) keep the average up minus the single right direction.
+function symEig3(a) {  // Jacobi eigen-decomposition of a symmetric 3x3 -> {w: [3], v: columns}
+  const A = a.map((r) => r.slice()), V = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  for (let sweep = 0; sweep < 50; sweep++) {
+    let off = 0;
+    for (let p = 0; p < 3; p++) for (let q = p + 1; q < 3; q++) off += A[p][q] ** 2;
+    if (off < 1e-20) break;
+    for (let p = 0; p < 3; p++) for (let q = p + 1; q < 3; q++) {
+      if (Math.abs(A[p][q]) < 1e-15) continue;
+      const th = (A[q][q] - A[p][p]) / (2 * A[p][q]);
+      const t = Math.sign(th || 1) / (Math.abs(th) + Math.sqrt(th * th + 1));
+      const c = 1 / Math.sqrt(t * t + 1), s = t * c;
+      for (let k = 0; k < 3; k++) {  // A = A * J
+        const akp = A[k][p], akq = A[k][q];
+        A[k][p] = c * akp - s * akq; A[k][q] = s * akp + c * akq;
+      }
+      for (let k = 0; k < 3; k++) {  // A = J^T * A
+        const apk = A[p][k], aqk = A[q][k];
+        A[p][k] = c * apk - s * aqk; A[q][k] = s * apk + c * aqk;
+      }
+      for (let k = 0; k < 3; k++) {
+        const vkp = V[k][p], vkq = V[k][q];
+        V[k][p] = c * vkp - s * vkq; V[k][q] = s * vkp + c * vkq;
+      }
+    }
+  }
+  return { w: [A[0][0], A[1][1], A[2][2]], v: V };
+}
+
+function estimateUp(frames) {
+  const up = new THREE.Vector3();
+  const M = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+  for (const f of frames) {
+    const m = f.c2w;
+    up.sub(new THREE.Vector3(m[0][1], m[1][1], m[2][1]));          // camera up = -y axis
+    const r = [m[0][0], m[1][0], m[2][0]];                           // camera right = x axis
+    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) M[i][j] += (r[i] * r[j]) / frames.length;
+  }
+  if (up.lengthSq() < 1e-8) return null;
+  up.normalize();
+  const mean = up.clone();
+  const { w, v } = symEig3(M);
+  for (let k = 0; k < 3; k++) {
+    if (w[k] > 0.01) {
+      const e = new THREE.Vector3(v[0][k], v[1][k], v[2][k]);
+      up.addScaledVector(e, -up.dot(e));
+    }
+  }
+  return up.lengthSq() < 1e-6 ? mean : up.normalize();
+}
+
+function alignSceneUp(frames) {
+  const up = estimateUp(frames);
+  if (!up) return;
+  root.quaternion.setFromUnitVectors(up, new THREE.Vector3(0, 1, 0));
+  root.updateMatrixWorld(true);
+}
+
 function setCameraToFrame(i) {
   const d = state.data;
   const f = d.frames[i];
@@ -232,11 +296,27 @@ function startJob(id) {
 }
 
 async function poll() {
-  const res = await fetch(`/api/jobs/${state.jobId}`);
-  if (!res.ok) { clearInterval(state.polling); return showStatus("Job not found", 0, true); }
+  let res;
+  try {
+    res = await fetch(`/api/jobs/${state.jobId}`);
+  } catch {
+    // Server down: keep polling quietly; the server marks interrupted jobs when it comes back
+    $("cancel-btn").classList.add("hidden");
+    return showStatus("Server not reachable: is uvicorn running? Retrying…", 0, true);
+  }
+  if (!res.ok) {
+    clearInterval(state.polling);
+    history.replaceState(null, "", location.pathname);
+    return showStatus("Job not found", 0, true);
+  }
   const s = await res.json();
+  const busy = s.state === "running" || s.state === "queued";
+  $("cancel-btn").classList.toggle("hidden", !busy);
+  $("cancel-btn").disabled = (s.message ?? "").startsWith("cancelling");
   if (s.state === "error") {
     clearInterval(state.polling);
+    // A job that failed before producing a scene is dead: forget it so a reload starts clean
+    if (!s.scene) history.replaceState(null, "", location.pathname);
     $("extract-btn").disabled = state.clicks.length === 0;
     return showStatus(`Error: ${s.error}`, s.progress ?? 0, true);
   }
@@ -252,6 +332,7 @@ async function poll() {
     $("select-section").classList.remove("hidden");
     buildFrameStrip();
     setFrame(0);
+    alignSceneUp(s.scene.frames);
     setCameraToFrame(0);
     await loadSceneMesh();
     for (const o of s.scene.objects) await addObject(o);
@@ -276,7 +357,7 @@ function buildFrameStrip() {
   state.data.frames.forEach((f, i) => {
     const img = document.createElement("img");
     img.src = `/data/${state.jobId}/${f.image}`;
-    img.onclick = () => { setFrame(i); setCameraToFrame(i); };
+    img.onclick = () => setFrame(i);  // only picks the frame for segmentation; "Reset view" jumps there
     strip.appendChild(img);
   });
 }
@@ -345,6 +426,12 @@ async function requestPreview() {
   if (!res.ok || seq !== previewSeq) return;
   $("mask-img").src = (await res.json()).mask;
 }
+
+$("cancel-btn").onclick = async () => {
+  $("cancel-btn").disabled = true;
+  await fetch(`/api/jobs/${state.jobId}/cancel`, { method: "POST" }).catch(() => {});
+  poll();
+};
 
 $("extract-btn").onclick = async () => {
   $("extract-btn").disabled = true;

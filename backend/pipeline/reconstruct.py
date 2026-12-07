@@ -139,10 +139,57 @@ def run_vggt_omega(frame_paths: list[Path], checkpoint: str, resolution: int = 5
     return recon
 
 
+def _load_images_long_side(frame_paths: list[Path], long_side: int = 518, patch: int = 14) -> torch.Tensor:
+    """Resize so the longer side is `long_side`, with both sides multiples of the patch size. No cropping.
+
+    VGGT's own loader fixes the *width* at 518 and center-crops the height to 518, which cuts off
+    ~40% of a portrait phone frame. This gives 518x294 for landscape (same as VGGT's loader) and
+    294x518 for portrait. All frames of one video share an aspect ratio, so they still batch together.
+    """
+    imgs = []
+    for p in frame_paths:
+        im = Image.open(p).convert("RGB")
+        w, h = im.size
+        s = long_side / max(w, h)
+        nw = max(patch, round(w * s / patch) * patch)
+        nh = max(patch, round(h * s / patch) * patch)
+        im = im.resize((nw, nh), Image.Resampling.BICUBIC)
+        imgs.append(torch.from_numpy(np.asarray(im, np.float32) / 255.0).permute(2, 0, 1))
+    shapes = {tuple(t.shape) for t in imgs}
+    if len(shapes) > 1:
+        raise ValueError(f"frames have different sizes after resizing: {shapes}")
+    return torch.stack(imgs)
+
+
+def unrotate_recon(r: Recon) -> Recon:
+    """Map a reconstruction of frames rotated 90° counter-clockwise (portrait -> landscape) back to the
+    upright portrait frames.
+
+    VGGT was trained on landscape images. Given portrait input it predicts the same field of view
+    for both axes, so fx/fy comes out as W/H (~0.57) and the scene is stretched ~1.76x horizontally.
+    So we run it on sideways frames and convert the result exactly. With L = rot90_ccw(P):
+        x_L = y_P,  y_L = W_P - x_P
+    =>  fx_P = fy_L,  fy_P = fx_L,  cx_P = W_P - cy_L,  cy_P = cx_L
+        camera axes: X_P = -Y_L, Y_P = X_L, Z_P = Z_L   (R_P = M R_L, t_P = M t_L)
+    """
+    M = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]], np.float32)
+    S, H_l, W_l = r.depth.shape
+    W_p = H_l
+    K = np.zeros_like(r.intrinsics)
+    K[:, 0, 0] = r.intrinsics[:, 1, 1]
+    K[:, 1, 1] = r.intrinsics[:, 0, 0]
+    K[:, 0, 2] = W_p - r.intrinsics[:, 1, 2]
+    K[:, 1, 2] = r.intrinsics[:, 0, 2]
+    K[:, 2, 2] = 1
+    E = np.einsum("ij,sjk->sik", M, r.extrinsics).astype(np.float32)
+    rot = lambda a: np.ascontiguousarray(np.rot90(a, k=-1, axes=(1, 2)))  # undo the CCW turn
+    return Recon(images=rot(r.images), extrinsics=E, intrinsics=K.astype(np.float32),
+                 depth=rot(r.depth), conf=rot(r.conf))
+
+
 @torch.no_grad()
 def run_vggt(frame_paths: list[Path], bf16_backbone: bool = True) -> Recon:
     from vggt.models.vggt import VGGT
-    from vggt.utils.load_fn import load_and_preprocess_images
     from vggt.utils.pose_enc import pose_encoding_to_extri_intri
 
     model = VGGT.from_pretrained("facebook/VGGT-1B").eval()
@@ -155,7 +202,11 @@ def run_vggt(frame_paths: list[Path], bf16_backbone: bool = True) -> Recon:
         model.aggregator.to(torch.bfloat16)
     model.to(device)
 
-    images = load_and_preprocess_images([str(p) for p in frame_paths]).to(device)
+    images = _load_images_long_side(frame_paths)
+    portrait = images.shape[-2] > images.shape[-1]
+    if portrait:  # VGGT only handles landscape well: run on sideways frames, convert back afterwards
+        images = torch.rot90(images, k=1, dims=(-2, -1))
+    images = images.to(device)
     with torch.inference_mode(), autocast_bf16(device, bf16):
         preds = model(images)
     extr, intr = pose_encoding_to_extri_intri(preds["pose_enc"].float(), images.shape[-2:])
@@ -166,6 +217,8 @@ def run_vggt(frame_paths: list[Path], bf16_backbone: bool = True) -> Recon:
         depth=_to_shw(preds["depth"]).astype(np.float32),
         conf=_to_shw(preds["depth_conf"]).astype(np.float32),
     )
+    if portrait:
+        recon = unrotate_recon(recon)
     del model, preds, images
     _free_gpu()
     return recon
@@ -194,6 +247,41 @@ def reconstruct(frame_paths: list[Path], out_dir: Path, backend: str = "omega",
     for i, img in enumerate(recon.images):
         Image.fromarray(img).save(proc / f"{i:05d}.jpg", quality=95)
     return recon
+
+
+def hires_targets(recon: Recon, frames: list[Path], max_side: int = 1024,
+                  aspect_tol: float = 0.02) -> tuple[np.ndarray, np.ndarray] | None:
+    """Full-resolution training images, plus intrinsics scaled to match them.
+
+    VGGT works at ~518 px, but splats trained at that size look blurry in a full-screen viewer.
+    The key frames were saved at up to 1024 px, and our loader only *resizes* (no crop or pad),
+    so scaling fx and cx by the width ratio and fy and cy by the height ratio maps the cameras exactly.
+    Returns None (stay at model resolution) when the aspect ratios disagree, which means the
+    model's loader cropped or padded and a plain rescale would misalign the cameras.
+    """
+    S, h, w = recon.depth.shape
+    if len(frames) != S:
+        return None
+    imgs = []
+    for p in frames:
+        im = Image.open(p).convert("RGB")
+        W, H = im.size
+        s = min(1.0, max_side / max(W, H))
+        if s < 1:
+            im = im.resize((round(W * s), round(H * s)), Image.Resampling.LANCZOS)
+        imgs.append(np.asarray(im))
+    H, W = imgs[0].shape[:2]
+    if any(i.shape[:2] != (H, W) for i in imgs):
+        return None
+    if abs((W / H) / (w / h) - 1) > aspect_tol:
+        print(f"[hires] aspect mismatch {W}x{H} vs model {w}x{h}: training at model resolution", flush=True)
+        return None
+    if W <= w:
+        return None  # nothing to gain
+    Ks = recon.intrinsics.copy()
+    Ks[:, 0, :] *= W / w   # fx, skew, cx
+    Ks[:, 1, :] *= H / h   # fy, cy
+    return np.stack(imgs), Ks.astype(np.float32)
 
 
 def _free_gpu() -> None:

@@ -62,3 +62,4 @@ button.secondary { background: transparent; color: var(--text); border: 1px soli
 #toolbar button.active { border-color: var(--accent); color: var(--accent); }
 #toolbar .sep { width: 1px; background: var(--line); }
 #empty-hint { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); pointer-events: none; }
+#cancel-btn { margin-top: 8px; width: 100%; }
