@@ -29,6 +29,7 @@ click ─► SAM2 (preview on 1 frame) ─► SAM2 video propagation (masks in a
 | `backend/server.py` | FastAPI server, one GPU worker thread |
 | `frontend/` | static web viewer (three.js + Spark from CDN, no build step) |
 | `scripts/run_pipeline.py` | same pipeline from the command line |
+| `comparison/` | separate analysis of VGGT-1B vs. VGGT-Ω vs. Depth Anything 3 (see `comparison/README.md`) |
 
 ## Setup (Linux, NVIDIA GPU with ≥ 8 GB, tested target: RTX 3070 Ti 8 GB)
 
@@ -80,6 +81,33 @@ Or headless:
 ```bash
 python scripts/run_pipeline.py build --input room.mp4 --job data/jobs/test
 python scripts/run_pipeline.py extract --job data/jobs/test --frame 0 --point 210 300
+```
+
+## Saving and reopening scenes
+
+Every result is kept in the job folder (`data/jobs/<id>/`), so a scene reopens without running VGGT,
+training or SAM again:
+
+| File | Produced by |
+|---|---|
+| `recon.npz`, `frames/`, `frames_proc/` | VGGT: cameras, depth, confidence, and the frames it saw |
+| `full.ply` | splat training (never changed afterwards) |
+| `labels.npy`, `scene.ply`, `objects/<k>.ply`, `cameras.json` | object extraction |
+| `layout.json` | where you moved, rotated, scaled or copied the objects (saved automatically) |
+| `meta.json` | name, settings, seed, timings, library versions |
+
+- **Reopen:** the *Saved scenes* list in the sidebar (or `http://localhost:8000/#<id>`). Objects come back where you left them, and you can keep extracting more.
+- **Export / import:** *Export .zip* downloads the results (not the video). *Import scene* opens them on any machine running the app, e.g. build on the cluster and edit on a laptop. A zip that has only `recon.npz` gets its splats trained on import.
+- **Retrain splats:** trains again from the saved `recon.npz` with the iterations chosen in the form, without VGGT inference. Training is seeded (`seed` in `meta.json`), but gsplat's GPU backward pass is not bit-exact, so two runs come out close but not identical. That's why `full.ply` itself is what gets saved.
+- **Clear all objects:** puts every object back into the room.
+
+Command line:
+
+```bash
+python scripts/run_pipeline.py build --job data/jobs/test --reuse --iterations 15000   # skip VGGT
+python scripts/run_pipeline.py export --job data/jobs/test --out test.zip              # --with-input adds the video
+python scripts/run_pipeline.py import --zip test.zip --job data/jobs/test2
+python scripts/run_pipeline.py reset --job data/jobs/test
 ```
 
 ## Setup on a Mac (Apple Silicon, e.g. M3 with 24 GB)

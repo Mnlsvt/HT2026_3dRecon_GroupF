@@ -121,10 +121,17 @@ def render(params, viewmat, K, W, H, sh_degree, render_mode="RGB"):
 
 def train(recon: Recon, iterations: int = 7000, sh_degree: int = 3, max_init_points: int = 300_000,
           progress: Callable[[float, str], None] | None = None, device: str = "cuda",
-          targets: tuple[np.ndarray, np.ndarray] | None = None) -> Gaussians:
+          targets: tuple[np.ndarray, np.ndarray] | None = None, seed: int | None = 0) -> Gaussians:
     """targets: optional (images (S,H,W,3) uint8, intrinsics (S,3,3)) at a higher resolution than the
-    model's frames (see reconstruct.hires_targets). Initialisation still uses VGGT's points."""
+    model's frames (see reconstruct.hires_targets). Initialisation still uses VGGT's points.
+
+    seed fixes the order frames are visited and torch's RNG. That makes runs repeatable up to GPU
+    floating-point non-determinism (gsplat's backward pass sums with atomics), not bit-exact."""
     from gsplat.strategy import DefaultStrategy
+
+    rng = np.random.default_rng(seed)
+    if seed is not None:
+        torch.manual_seed(seed)
 
     if progress:
         progress(0.0, "loading gsplat CUDA kernels (the very first run compiles them: ~30 min, once)")
@@ -163,7 +170,7 @@ def train(recon: Recon, iterations: int = 7000, sh_degree: int = 3, max_init_poi
     window = _gaussian_window(device=device)
 
     for step in range(iterations):
-        i = np.random.randint(S)
+        i = int(rng.integers(S))
         sh_now = min(step // 1000, sh_degree)
         renders, alphas, info = render(params, viewmats[i], Ks[i], W, H, sh_now)
         pred = renders[0].clamp(0, 1)                              # H, W, 3

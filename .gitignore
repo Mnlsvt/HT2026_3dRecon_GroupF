@@ -6,3 +6,5 @@ checkpoints/
 *.pt
 *.ply
 .ipynb_checkpoints/
+logs/
+results/

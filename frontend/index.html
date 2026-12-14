@@ -19,6 +19,15 @@
   <aside id="sidebar">
     <h1>Room Splat Editor</h1>
 
+    <section id="saved-section">
+      <h2>Saved scenes</h2>
+      <p class="hint">Reopen a scene without running VGGT or training again, or import an exported .zip.</p>
+      <ul id="job-list"></ul>
+      <label class="file-btn secondary">Import scene (.zip)
+        <input type="file" id="import-file" accept=".zip,application/zip" />
+      </label>
+    </section>
+
     <section id="upload-section">
       <h2>1. Capture</h2>
       <p class="hint">Upload a short video (10–30 s) slowly walking around the room, or several photos.</p>
@@ -41,6 +50,12 @@
         <div class="bar"><div id="status-bar"></div></div>
         <button id="cancel-btn" class="secondary hidden">Cancel</button>
       </div>
+      <div id="scene-actions" class="hidden">
+        <div class="row">
+          <button id="export-btn" class="secondary" title="Download recon.npz, splats, objects and layout as a .zip">Export .zip</button>
+          <button id="retrain-btn" class="secondary" title="Train the splats again from the saved VGGT result (uses the iterations above, clears objects)">Retrain splats</button>
+        </div>
+      </div>
     </section>
 
     <section id="select-section" class="hidden">
@@ -62,6 +77,8 @@
       <h2>3. Arrange</h2>
       <p class="hint">Click an object in 3D or in the list. <b>W</b> move · <b>E</b> rotate · <b>R</b> scale · <b>Esc</b> deselect</p>
       <ul id="object-list"></ul>
+      <p class="hint" id="layout-hint">Moves are saved automatically.</p>
+      <button id="reset-objects-btn" class="secondary" title="Put every extracted object back into the room">Clear all objects</button>
     </section>
   </aside>
 
