@@ -63,3 +63,20 @@ button.secondary { background: transparent; color: var(--text); border: 1px soli
 #toolbar .sep { width: 1px; background: var(--line); }
 #empty-hint { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); pointer-events: none; }
 #cancel-btn { margin-top: 8px; width: 100%; }
+
+#job-list { list-style: none; padding: 0; margin: 0 0 8px; display: flex; flex-direction: column; gap: 6px;
+  max-height: 240px; overflow-y: auto; }
+#job-list li { display: flex; align-items: center; gap: 8px; padding: 6px; border: 1px solid var(--line);
+  border-radius: 6px; cursor: pointer; }
+#job-list li.active { border-color: var(--accent); }
+#job-list li.disabled { cursor: default; opacity: .6; }
+#job-list img { width: 48px; height: 32px; object-fit: cover; border-radius: 3px; background: #000; flex: none; }
+#job-list .info { flex: 1; min-width: 0; }
+#job-list .info div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#job-list small { color: var(--muted); }
+#job-list li button { padding: 3px 7px; font-size: 12px; }
+.file-btn { flex-direction: row; justify-content: center; border: 1px solid var(--line); border-radius: 6px;
+  padding: 8px 12px; color: var(--text); font-weight: 600; cursor: pointer; }
+.file-btn input { display: none; }
+#reset-objects-btn { width: 100%; margin-top: 4px; }
+#layout-hint { margin: 8px 0 4px; }

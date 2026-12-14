@@ -17,6 +17,7 @@ import base64
 import io
 import json
 import shutil
+import tempfile
 import traceback
 import threading
 import uuid
@@ -25,8 +26,10 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 from PIL import Image
 from pydantic import BaseModel
 
@@ -198,9 +201,132 @@ async def create_job(files: list[UploadFile] = File(...), num_frames: int = Form
         suffix = Path(f.filename or "").suffix.lower() or ".bin"
         with open(job / "input" / f"{i:04d}{suffix}", "wb") as out:
             shutil.copyfileobj(f.file, out)
+    names = [Path(f.filename or "").stem for f in files if f.filename]
+    name = names[0] if len(names) == 1 else f"{names[0]} (+{len(names) - 1})" if names else job_id
+    jobs.update_meta(job, name=name, created=jobs._now())
     set_status(job, state="queued", stage="queued", progress=0.0, message="waiting for GPU")
     run_task(job, jobs.build_scene, job, num_frames=num_frames, backend=BACKEND,
              iterations=iterations, progress=progress_fn(job))
+    return {"id": job_id}
+
+
+@app.get("/api/jobs")
+def list_jobs():
+    """Every job folder on disk, newest first, so saved scenes can be reopened from the UI."""
+    out = []
+    for d in DATA.iterdir():
+        f = d / "status.json"
+        if not f.exists():
+            continue
+        try:
+            status = json.loads(f.read_text())
+        except ValueError:
+            continue
+        meta = jobs.read_meta(d)
+        try:
+            n_obj = len(json.loads((d / "cameras.json").read_text()).get("objects", []))
+        except (OSError, ValueError):
+            n_obj = 0
+        out.append({
+            "id": d.name, "name": meta.get("name") or d.name,
+            "created": meta.get("created") or "", "mtime": f.stat().st_mtime,
+            "state": status.get("state"), "has_scene": jobs.has_scene(d), "objects": n_obj,
+            "thumb": f"/data/{d.name}/frames_proc/00000.jpg" if (d / "frames_proc" / "00000.jpg").exists() else None,
+            "train": meta.get("train"), "recon": meta.get("recon"),
+        })
+    out.sort(key=lambda j: j["mtime"], reverse=True)
+    return out
+
+
+def _require_idle(job: Path) -> None:
+    with _lock:
+        busy = job.name in _tasks
+    if busy:
+        raise HTTPException(409, "this scene is busy (a task is queued or running); wait or cancel it")
+
+
+@app.delete("/api/jobs/{job_id}")
+def delete_job(job_id: str):
+    job = job_dir(job_id)
+    _require_idle(job)
+    shutil.rmtree(job)
+    return {"ok": True}
+
+
+@app.put("/api/jobs/{job_id}/layout")
+def put_layout(job_id: str, layout: dict = Body(...)):
+    job = job_dir(job_id)
+    if not isinstance(layout.get("instances"), list):
+        raise HTTPException(400, "layout needs an 'instances' list")
+    jobs.save_layout(job, layout)
+    return {"ok": True}
+
+
+@app.post("/api/jobs/{job_id}/reset")
+def reset_objects(job_id: str):
+    """Put every extracted object back into the room (keeps VGGT output and trained splats)."""
+    job = job_dir(job_id)
+    _require_idle(job)
+    if not jobs.has_scene(job):
+        raise HTTPException(400, "scene not built yet")
+    set_status(job, state="queued", stage="queued", progress=0.0, message="clearing objects")
+    run_task(job, lambda: (jobs.reset_objects(job), progress_fn(job)("done", 1.0, "objects cleared")))
+    return {"ok": True}
+
+
+class Retrain(BaseModel):
+    iterations: int = 7000
+    seed: int = 0
+
+
+@app.post("/api/jobs/{job_id}/retrain")
+def retrain(job_id: str, r: Retrain):
+    """Train the splats again from the saved VGGT result (no VGGT inference). Clears objects."""
+    job = job_dir(job_id)
+    _require_idle(job)
+    if not (job / "recon.npz").exists():
+        raise HTTPException(400, "no saved VGGT result (recon.npz) in this scene")
+    set_status(job, state="queued", stage="queued", progress=0.0, message="waiting for GPU")
+    run_task(job, jobs.build_scene, job, iterations=r.iterations, seed=r.seed, reuse=True,
+             progress=progress_fn(job))
+    return {"ok": True}
+
+
+@app.get("/api/jobs/{job_id}/export")
+def export(job_id: str, include_input: bool = False):
+    """Download the scene's saved results as a .zip that /api/import (or another machine) can reopen."""
+    job = job_dir(job_id)
+    _require_idle(job)
+    if not jobs.has_scene(job):
+        raise HTTPException(400, "scene not built yet")
+    path = jobs.export_job(job, include_input=include_input)
+    name = "".join(c if c.isalnum() or c in "-_" else "_" for c in jobs.read_meta(job).get("name", job_id))
+    return FileResponse(path, media_type="application/zip", filename=f"{name}-{job_id}.zip",
+                        background=BackgroundTask(path.unlink, missing_ok=True))
+
+
+@app.post("/api/import")
+def import_scene(file: UploadFile = File(...), iterations: int = Form(7000)):
+    """Open a scene exported earlier. Needs no inference, unless the archive holds only recon.npz
+    (VGGT output without splats): then the splats are trained from it."""
+    job_id = uuid.uuid4().hex[:10]
+    job = DATA / job_id
+    with tempfile.NamedTemporaryFile(suffix=".zip") as tmp:
+        shutil.copyfileobj(file.file, tmp)
+        tmp.flush()
+        try:
+            jobs.import_job(Path(tmp.name), job)
+        except Exception as e:  # bad zip, missing recon.npz, unreadable arrays...
+            shutil.rmtree(job, ignore_errors=True)
+            raise HTTPException(400, f"could not import {file.filename}: {e}")
+    meta = jobs.read_meta(job)
+    jobs.update_meta(job, name=meta.get("name") or Path(file.filename or job_id).stem,
+                     created=meta.get("created") or jobs._now())
+    if jobs.has_scene(job):
+        set_status(job, state="ready", stage="done", progress=1.0, message="imported")
+    else:
+        set_status(job, state="queued", stage="queued", progress=0.0, message="training splats from imported VGGT result")
+        run_task(job, jobs.build_scene, job, iterations=iterations, reuse=True, progress=progress_fn(job))
     return {"id": job_id}
 
 
@@ -214,6 +340,8 @@ def get_job(job_id: str):
     cams = job / "cameras.json"
     if cams.exists():
         status["scene"] = json.loads(cams.read_text())
+        status["scene"]["layout"] = jobs.read_layout(job)
+    status["meta"] = jobs.read_meta(job)
     return status
 
 

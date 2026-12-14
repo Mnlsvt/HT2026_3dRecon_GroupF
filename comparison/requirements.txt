@@ -1,0 +1,19 @@
+# On top of backend/requirements.txt. The model packages themselves are installed separately
+# (see comparison/README.md); Depth Anything 3 with --no-deps, because its full dependencies pull in
+# xformers, open3d and gsplat. The list below is what it actually needs to load.
+matplotlib
+safetensors
+einops
+omegaconf
+addict
+imageio
+moviepy==1.0.3
+pycolmap
+trimesh
+typer
+pillow-heif
+plyfile
+requests
+scipy
+e3nn
+evo

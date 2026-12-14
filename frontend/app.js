@@ -25,7 +25,10 @@ root.rotation.x = Math.PI;
 scene.add(root);
 
 const gizmo = new TransformControls(camera, renderer.domElement);
-gizmo.addEventListener("dragging-changed", (e) => (orbit.enabled = !e.value));
+gizmo.addEventListener("dragging-changed", (e) => {
+  orbit.enabled = !e.value;
+  if (!e.value) saveLayout();  // a move/rotate/scale just ended
+});
 scene.add(gizmo.getHelper());
 
 function resize() {
@@ -151,11 +154,19 @@ async function loadSceneMesh() {
 }
 
 let instanceCounter = 0;
-async function addObject(info, { duplicateOf = null } = {}) {
+// transform: a saved layout entry {name, position, quaternion, scale} to restore instead of the pivot
+async function addObject(info, { duplicateOf = null, transform = null } = {}) {
   const key = `obj-${++instanceCounter}`;
   const group = new THREE.Group();
   const src = duplicateOf ? state.objects.get(duplicateOf).group : null;
-  if (src) {
+  let initial = null;
+  if (transform) {
+    group.position.fromArray(transform.position);
+    group.quaternion.fromArray(transform.quaternion);
+    group.scale.fromArray(transform.scale);
+    // "Reset" goes back to where the object was cut out of the room
+    initial = { p: new THREE.Vector3().fromArray(info.pivot), q: new THREE.Quaternion(), s: new THREE.Vector3(1, 1, 1) };
+  } else if (src) {
     group.position.copy(src.position);
     group.quaternion.copy(src.quaternion);
     group.scale.copy(src.scale);
@@ -170,8 +181,8 @@ async function addObject(info, { duplicateOf = null } = {}) {
   root.add(group);
   state.objects.set(key, {
     group, mesh, info,
-    name: duplicateOf ? `${state.objects.get(duplicateOf).name} copy` : `Object ${info.id}`,
-    initial: { p: group.position.clone(), q: group.quaternion.clone(), s: group.scale.clone() },
+    name: transform?.name ?? (duplicateOf ? `${state.objects.get(duplicateOf).name} copy` : `Object ${info.id}`),
+    initial: initial ?? { p: group.position.clone(), q: group.quaternion.clone(), s: group.scale.clone() },
   });
   renderObjectList();
   await mesh.initialized;
@@ -185,13 +196,54 @@ function selectObject(key) {
   renderObjectList();
 }
 
-function removeObject(key) {
+function removeObject(key, { save = true } = {}) {
   const o = state.objects.get(key);
   if (state.selected === key) selectObject(null);
   root.remove(o.group);
   o.mesh.dispose();
   state.objects.delete(key);
   renderObjectList();
+  if (save) saveLayout();
+}
+
+// ---------------------------------------------------------------- layout persistence
+// Where each object instance sits (relative to the scene root, so independent of the viewer's
+// up-alignment) is stored server-side in layout.json and restored when the scene is reopened.
+function layoutPayload() {
+  return {
+    known: state.data.objects.map((o) => o.id),
+    instances: [...state.objects.values()].map((o) => ({
+      object: o.info.id, name: o.name,
+      position: o.group.position.toArray(), quaternion: o.group.quaternion.toArray(), scale: o.group.scale.toArray(),
+    })),
+  };
+}
+
+let layoutTimer = null;
+function saveLayout() {
+  if (!state.data || !state.jobId) return;
+  const jobId = state.jobId, body = JSON.stringify(layoutPayload());
+  clearTimeout(layoutTimer);
+  layoutTimer = setTimeout(async () => {
+    const res = await fetch(`/api/jobs/${jobId}/layout`, {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body,
+    }).catch(() => null);
+    if (jobId === state.jobId) {
+      $("layout-hint").textContent = res?.ok ? "Moves are saved automatically." : "Could not save the layout (server unreachable?)";
+    }
+  }, 300);
+}
+
+async function restoreObjects(sceneData) {
+  const layout = sceneData.layout;
+  const byId = new Map(sceneData.objects.map((o) => [o.id, o]));
+  const known = new Set(layout?.known ?? []);
+  for (const inst of layout?.instances ?? []) {
+    const info = byId.get(inst.object);
+    if (info) await addObject(info, { transform: inst });
+  }
+  // objects extracted after the layout was saved (or no layout yet) start at their pivot
+  for (const o of sceneData.objects) if (!known.has(o.id)) await addObject(o);
 }
 
 function renderObjectList() {
@@ -212,8 +264,9 @@ function renderObjectList() {
       o.group.position.copy(o.initial.p);
       o.group.quaternion.copy(o.initial.q);
       o.group.scale.copy(o.initial.s);
+      saveLayout();
     });
-    mk("Copy", () => addObject(o.info, { duplicateOf: key }));
+    mk("Copy", async () => { await addObject(o.info, { duplicateOf: key }); saveLayout(); });
     mk("✕", () => removeObject(key));
     li.onclick = () => selectObject(key);
     ul.appendChild(li);
@@ -272,8 +325,7 @@ $("upload-form").onsubmit = async (e) => {
   const res = await fetch("/api/jobs", { method: "POST", body: fd });
   if (!res.ok) return showStatus(`Upload failed: ${await res.text()}`, 0, true);
   const { id } = await res.json();
-  location.hash = id;
-  startJob(id);
+  openJob(id);
 };
 
 function showStatus(text, frac, error = false) {
@@ -287,6 +339,33 @@ const STAGE_LABEL = {
   queued: "Queued", frames: "Extracting frames", reconstruct: "VGGT reconstruction",
   train: "Training Gaussians", segment: "Tracking object", lift: "Lifting mask to 3D", done: "Done",
 };
+
+// Drop whatever scene is shown and load another job (or the same one again, e.g. after a retrain).
+function teardown() {
+  clearInterval(state.polling);
+  clearTimeout(layoutTimer);
+  selectObject(null);
+  for (const key of [...state.objects.keys()]) removeObject(key, { save: false });
+  if (state.sceneMesh) {
+    root.remove(state.sceneMesh);
+    state.sceneMesh.dispose();
+    state.sceneMesh = null;
+  }
+  state.data = null;
+  state.clicks = [];
+  $("mask-img").removeAttribute("src");
+  $("frame-strip").innerHTML = "";
+  for (const id of ["select-section", "objects-section", "toolbar", "scene-actions", "status"]) $(id).classList.add("hidden");
+  $("empty-hint").classList.remove("hidden");
+  $("toggle-scene").textContent = "Hide room";
+}
+
+function openJob(id) {
+  teardown();
+  location.hash = id;
+  startJob(id);
+  renderJobList();
+}
 
 function startJob(id) {
   state.jobId = id;
@@ -307,6 +386,7 @@ async function poll() {
   if (!res.ok) {
     clearInterval(state.polling);
     history.replaceState(null, "", location.pathname);
+    state.jobId = null;
     return showStatus("Job not found", 0, true);
   }
   const s = await res.json();
@@ -325,29 +405,32 @@ async function poll() {
 
   clearInterval(state.polling);
   const firstLoad = !state.data;
+  const prevIds = new Set((state.data?.objects ?? []).map((o) => o.id));
   state.data = s.scene;
   if (firstLoad) {
     $("empty-hint").classList.add("hidden");
     $("toolbar").classList.remove("hidden");
     $("select-section").classList.remove("hidden");
+    $("scene-actions").classList.remove("hidden");
     buildFrameStrip();
     setFrame(0);
     alignSceneUp(s.scene.frames);
     setCameraToFrame(0);
     await loadSceneMesh();
-    for (const o of s.scene.objects) await addObject(o);
+    await restoreObjects(s.scene);
   } else {
     // A new object was extracted: reload the room (now with a hole) and add the object
-    const known = new Set([...state.objects.values()].map((o) => o.info.id));
     await loadSceneMesh();
     for (const o of s.scene.objects) {
-      if (!known.has(o.id)) selectObject(await addObject(o));
+      if (!prevIds.has(o.id)) selectObject(await addObject(o));
     }
+    saveLayout();
     state.clicks = [];
     drawClicks();
     $("mask-img").removeAttribute("src");
   }
   $("extract-btn").disabled = state.clicks.length === 0;
+  renderJobList();
 }
 
 // ---------------------------------------------------------------- 2D frame picking
@@ -442,5 +525,96 @@ $("extract-btn").onclick = async () => {
   startJob(state.jobId);
 };
 
+// ---------------------------------------------------------------- saved scenes
+async function renderJobList() {
+  let list;
+  try {
+    list = await (await fetch("/api/jobs")).json();
+  } catch {
+    return;
+  }
+  const ul = $("job-list");
+  ul.innerHTML = "";
+  if (!list.length) ul.innerHTML = `<li class="disabled"><small>No saved scenes yet.</small></li>`;
+  for (const j of list) {
+    const li = document.createElement("li");
+    li.className = j.id === state.jobId ? "active" : "";
+    const busy = j.state === "running" || j.state === "queued";
+    const when = j.created ? new Date(j.created).toLocaleString() : new Date(j.mtime * 1000).toLocaleString();
+    const what = busy ? j.state : !j.has_scene ? (j.state === "error" ? "failed" : "no scene")
+      : `${j.objects} object${j.objects === 1 ? "" : "s"}${j.train ? ` · ${j.train.trainer} ${j.train.iterations} it` : ""}`;
+    const thumb = document.createElement(j.thumb ? "img" : "div");
+    if (j.thumb) thumb.src = j.thumb;
+    const info = document.createElement("div");
+    info.className = "info";
+    info.innerHTML = `<div></div><small></small>`;
+    info.firstChild.textContent = j.name;
+    info.lastChild.textContent = `${when} · ${what}`;
+    li.append(thumb, info);
+    const mk = (label, title, fn) => {
+      const b = document.createElement("button");
+      b.className = "secondary";
+      b.textContent = label;
+      b.title = title;
+      b.disabled = busy;
+      b.onclick = (e) => { e.stopPropagation(); fn(); };
+      li.appendChild(b);
+    };
+    if (j.has_scene) mk("⤓", "Export as .zip", () => downloadExport(j.id));
+    mk("✕", "Delete this scene from the server", async () => {
+      if (!confirm(`Delete "${j.name}" and all its results? This can't be undone.`)) return;
+      const res = await fetch(`/api/jobs/${j.id}`, { method: "DELETE" });
+      if (!res.ok) return alert(await res.text());
+      if (j.id === state.jobId) { teardown(); state.jobId = null; history.replaceState(null, "", location.pathname); }
+      renderJobList();
+    });
+    li.onclick = () => j.id !== state.jobId && openJob(j.id);
+    ul.appendChild(li);
+  }
+}
+
+function downloadExport(id) {
+  const a = document.createElement("a");
+  a.href = `/api/jobs/${id}/export`;
+  a.download = "";
+  a.click();
+}
+
+$("import-file").onchange = async (e) => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  const fd = new FormData();
+  fd.append("file", file);
+  fd.append("iterations", $("iterations").value);
+  showStatus(`Importing ${file.name}…`, 0);
+  const res = await fetch("/api/import", { method: "POST", body: fd }).catch(() => null);
+  if (!res?.ok) return showStatus(`Import failed: ${res ? await res.text() : "server not reachable"}`, 0, true);
+  openJob((await res.json()).id);
+};
+
+$("export-btn").onclick = () => state.jobId && downloadExport(state.jobId);
+
+async function postAndReload(url, body) {
+  const res = await fetch(url, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body ?? {}),
+  }).catch(() => null);
+  if (!res?.ok) return showStatus(`Failed: ${res ? await res.text() : "server not reachable"}`, 0, true);
+  openJob(state.jobId);  // reload the scene from scratch once the task finishes
+}
+
+$("retrain-btn").onclick = () => {
+  const it = $("iterations").value;
+  if (!confirm(`Train the splats again from the saved VGGT result (${it} iterations, no VGGT inference)? ` +
+               "Extracted objects and their layout are cleared.")) return;
+  postAndReload(`/api/jobs/${state.jobId}/retrain`, { iterations: Number(it) });
+};
+
+$("reset-objects-btn").onclick = () => {
+  if (!confirm("Put every extracted object back into the room and forget their positions?")) return;
+  postAndReload(`/api/jobs/${state.jobId}/reset`);
+};
+
 // Resume a job from the URL hash (e.g. after a page reload)
-if (location.hash.length > 1) startJob(location.hash.slice(1));
+renderJobList();
+if (location.hash.length > 1) openJob(location.hash.slice(1));
