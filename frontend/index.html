@@ -19,10 +19,17 @@
   <aside id="sidebar">
     <h1>Room Splat Editor</h1>
 
+    <section id="snapshot-section">
+      <h2>Saved</h2>
+      <p class="hint">Finished reconstructions saved with <b>Save</b>. Opening one needs no GPU and gives a
+        fresh copy, so objects you extract (SAM runs live) never change the saved version.</p>
+      <ul id="saved-list" class="scene-list"></ul>
+    </section>
+
     <section id="saved-section">
-      <h2>Saved scenes</h2>
-      <p class="hint">Reopen a scene without running VGGT or training again, or import an exported .zip.</p>
-      <ul id="job-list"></ul>
+      <h2>Recent scenes</h2>
+      <p class="hint">Every job on this server, with its extracted objects. Reopen one, or import an exported .zip.</p>
+      <ul id="job-list" class="scene-list"></ul>
       <label class="file-btn secondary">Import scene (.zip)
         <input type="file" id="import-file" accept=".zip,application/zip" />
       </label>
@@ -33,6 +40,10 @@
       <p class="hint">Upload a short video (10–30 s) slowly walking around the room, or several photos.</p>
       <form id="upload-form">
         <input type="file" id="files" accept="video/*,image/*" multiple required />
+        <label>Model
+          <select id="backend"><option value="">loading…</option></select>
+        </label>
+        <p class="hint" id="backend-hint"></p>
         <label>Frames <span id="nf-val">20</span>
           <input type="range" id="num-frames" min="8" max="32" value="20" />
         </label>
@@ -51,6 +62,9 @@
         <button id="cancel-btn" class="secondary hidden">Cancel</button>
       </div>
       <div id="scene-actions" class="hidden">
+        <div class="row">
+          <button id="save-btn" title="Save VGGT result, trained splats and depth maps to the Saved list, to reopen later without a GPU (objects are not saved)">Save</button>
+        </div>
         <div class="row">
           <button id="export-btn" class="secondary" title="Download recon.npz, splats, objects and layout as a .zip">Export .zip</button>
           <button id="retrain-btn" class="secondary" title="Train the splats again from the saved VGGT result (uses the iterations above, clears objects)">Retrain splats</button>

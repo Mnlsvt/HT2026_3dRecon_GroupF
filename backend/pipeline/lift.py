@@ -37,17 +37,21 @@ def render_depths(g: Gaussians, recon: Recon, device="cuda") -> torch.Tensor:
 @torch.no_grad()
 def select_gaussians(g: Gaussians, recon: Recon, masks: np.ndarray, exclude: np.ndarray | None = None,
                      depth_tol: float | None = None, min_score: float = 0.6, min_views: int = 2,
-                     device: str | None = None) -> np.ndarray:
+                     device: str | None = None, rendered_depths: np.ndarray | None = None) -> np.ndarray:
     """Returns a boolean (N,) array marking the object's Gaussians.
 
-    On CUDA the occlusion test uses depth rendered from the splats (gsplat). Elsewhere (Mac/CPU)
-    it falls back to VGGT's depth maps with a looser tolerance, and the voting runs on the CPU:
-    it's only a few matrix multiplies per frame.
+    The occlusion test uses depth rendered from the splats: `rendered_depths` (S, H, W) if given
+    (precomputed on a GPU and saved with the scene, see jobs.precompute_depths), else rendered now
+    with gsplat on CUDA. Without either (Mac/CPU, no saved depth) it falls back to VGGT's depth maps
+    with a looser tolerance. The voting itself is a few matrix multiplies per frame, fine on a CPU.
     """
     S, H, W = recon.depth.shape
     assert masks.shape == (S, H, W), f"mask shape {masks.shape} != frames {(S, H, W)}"
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-    if device == "cuda":
+    if rendered_depths is not None and rendered_depths.shape == (S, H, W):
+        depths = torch.from_numpy(rendered_depths.astype(np.float32)).to(device)
+        depth_tol = 0.05 if depth_tol is None else depth_tol
+    elif device == "cuda":
         depths = render_depths(g, recon, device)
         depth_tol = 0.05 if depth_tol is None else depth_tol
     else:

@@ -34,11 +34,15 @@ from PIL import Image
 from pydantic import BaseModel
 
 from pipeline import jobs
+from pipeline.reconstruct import available_backends, default_backend
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = Path(os.environ.get("DATA_DIR", ROOT / "data" / "jobs"))
 DATA.mkdir(parents=True, exist_ok=True)
-BACKEND = os.environ.get("RECON_BACKEND", "omega")  # "omega" or "vggt"
+# Saved snapshots: pipeline outputs up to training (no objects), to reopen on a machine without a GPU
+SAVED = Path(os.environ.get("SAVED_DIR", ROOT / "data" / "saved"))
+SAVED.mkdir(parents=True, exist_ok=True)
+# Reconstruction model: chosen per upload in the UI; RECON_BACKEND (vggt | omega | da3) sets the default.
 
 gpu = ThreadPoolExecutor(max_workers=1)
 
@@ -98,7 +102,7 @@ async def no_stale_frontend(request, call_next):
     """Make browsers revalidate the app's HTML/JS/CSS on every load (a cheap 304 when unchanged),
     so a code update never leaves a stale app.js running against a new page."""
     response = await call_next(request)
-    if not request.url.path.startswith(("/api/", "/data/")):
+    if not request.url.path.startswith(("/api/", "/data/", "/saved-data/")):
         response.headers["Cache-Control"] = "no-cache"
     return response
 
@@ -193,7 +197,13 @@ def cancel_job(job: Path) -> str:
 
 @app.post("/api/jobs")
 async def create_job(files: list[UploadFile] = File(...), num_frames: int = Form(20),
-                     iterations: int = Form(7000)):
+                     iterations: int = Form(7000), backend: str | None = Form(None)):
+    backend = backend or default_backend()
+    info = available_backends().get(backend)
+    if info is None:
+        raise HTTPException(400, f"unknown model '{backend}'")
+    if not info["available"]:
+        raise HTTPException(400, f"{info['label']} can't run on this server: {info['reason']}")
     job_id = uuid.uuid4().hex[:10]
     job = DATA / job_id
     (job / "input").mkdir(parents=True)
@@ -205,9 +215,16 @@ async def create_job(files: list[UploadFile] = File(...), num_frames: int = Form
     name = names[0] if len(names) == 1 else f"{names[0]} (+{len(names) - 1})" if names else job_id
     jobs.update_meta(job, name=name, created=jobs._now())
     set_status(job, state="queued", stage="queued", progress=0.0, message="waiting for GPU")
-    run_task(job, jobs.build_scene, job, num_frames=num_frames, backend=BACKEND,
+    run_task(job, jobs.build_scene, job, num_frames=num_frames, backend=backend,
              iterations=iterations, progress=progress_fn(job))
     return {"id": job_id}
+
+
+@app.get("/api/backends")
+def backends():
+    """Reconstruction models for the upload form: which ones can run here, and the default."""
+    return {"default": default_backend(),
+            "backends": [{"id": k, **v} for k, v in available_backends().items()]}
 
 
 @app.get("/api/jobs")
@@ -387,5 +404,88 @@ def extract(job_id: str, c: Clicks):
     return {"ok": True}
 
 
+# ----------------------------------------------------------------------------- saved snapshots
+
+class SaveRequest(BaseModel):
+    name: str | None = None
+
+
+@app.post("/api/jobs/{job_id}/save")
+def save_job(job_id: str, r: SaveRequest | None = None):
+    """Snapshot the job's pipeline outputs (VGGT, trained splats, rendered depth) into data/saved/.
+    Extracted objects are not included: extraction is what runs live, on the CPU if need be."""
+    job = job_dir(job_id)
+    _require_idle(job)
+    if not jobs.has_scene(job):
+        raise HTTPException(400, "scene not built yet")
+    sid = uuid.uuid4().hex[:10]
+    name = ((r and r.name) or "").strip() or jobs.read_meta(job).get("name") or job_id
+    try:
+        if jobs.depth_pending(job):  # depth maps still have to be rendered: queue behind other GPU work
+            manifest = gpu.submit(jobs.save_snapshot, job, SAVED / sid, name).result()
+        else:
+            manifest = jobs.save_snapshot(job, SAVED / sid, name)
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(500, f"could not save: {e}")
+    return {"id": sid, **manifest}
+
+
+def saved_dir(sid: str) -> Path:
+    p = (SAVED / sid).resolve()
+    if p.parent != SAVED.resolve() or jobs.read_manifest(p) is None:
+        raise HTTPException(404, "saved scene not found")
+    return p
+
+
+@app.get("/api/saved")
+def list_saved():
+    out = []
+    for d in SAVED.iterdir():
+        m = jobs.read_manifest(d)
+        if m is None:
+            continue
+        out.append({**m, "id": d.name,
+                    "thumb": f"/saved-data/{d.name}/frames_proc/00000.jpg"
+                    if (d / "frames_proc" / "00000.jpg").exists() else None})
+    out.sort(key=lambda m: m.get("saved", ""), reverse=True)
+    return out
+
+
+@app.post("/api/saved/{sid}/open")
+def open_saved(sid: str):
+    """Open a fresh working copy of a snapshot (no GPU needed); the snapshot stays unchanged."""
+    src = saved_dir(sid)
+    job_id = uuid.uuid4().hex[:10]
+    job = DATA / job_id
+    try:
+        jobs.open_snapshot(src, job)
+    except Exception as e:
+        traceback.print_exc()
+        shutil.rmtree(job, ignore_errors=True)
+        raise HTTPException(500, f"could not open saved scene: {e}")
+    set_status(job, state="ready", stage="done", progress=1.0, message="opened from saved")
+    return {"id": job_id}
+
+
+@app.patch("/api/saved/{sid}")
+def rename_saved(sid: str, r: SaveRequest):
+    d = saved_dir(sid)
+    name = (r.name or "").strip()
+    if not name:
+        raise HTTPException(400, "name is empty")
+    m = jobs.read_manifest(d)
+    m["name"] = name
+    (d / "saved.json").write_text(json.dumps(m, indent=1))
+    return {"ok": True}
+
+
+@app.delete("/api/saved/{sid}")
+def delete_saved(sid: str):
+    shutil.rmtree(saved_dir(sid))
+    return {"ok": True}
+
+
 app.mount("/data", StaticFiles(directory=DATA), name="data")
+app.mount("/saved-data", StaticFiles(directory=SAVED), name="saved-data")
 app.mount("/", StaticFiles(directory=ROOT / "frontend", html=True), name="frontend")

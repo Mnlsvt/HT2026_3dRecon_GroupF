@@ -46,7 +46,8 @@ def main():
     b.add_argument("--job", required=True)
     b.add_argument("--frames", type=int, default=20)
     b.add_argument("--iterations", type=int, default=7000)
-    b.add_argument("--backend", choices=["omega", "vggt"], default="omega")
+    b.add_argument("--backend", choices=["omega", "vggt", "da3"], default=None,
+                   help="reconstruction model (default: $RECON_BACKEND, else the first installed of omega, vggt, da3)")
     b.add_argument("--checkpoint", default=None)
     b.add_argument("--trainer", choices=["gsplat", "opensplat", "none"], default=None,
                    help="default: gsplat on CUDA, opensplat if installed, otherwise none")

@@ -1,6 +1,13 @@
 """Pipeline package. Sets process-wide environment defaults before torch/gsplat are imported."""
 
 import os
+import sys
+
+# Model code copied into the repo (see third_party/README.md): VGGT-Omega and Depth Anything 3.
+# Appended, so a pip-installed copy of either package takes precedence over the bundled one.
+_THIRD_PARTY = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "third_party")
+if os.path.isdir(_THIRD_PARTY) and _THIRD_PARTY not in sys.path:
+    sys.path.append(_THIRD_PARTY)
 
 # gsplat compiles its CUDA kernels the first time it runs. By default the build starts one
 # nvcc process per CPU thread, and each can take 2-3 GB of RAM. On a 16-thread laptop with

@@ -321,6 +321,7 @@ $("upload-form").onsubmit = async (e) => {
   for (const f of $("files").files) fd.append("files", f);
   fd.append("num_frames", $("num-frames").value);
   fd.append("iterations", $("iterations").value);
+  if ($("backend").value) fd.append("backend", $("backend").value);
   showStatus("Uploading…", 0);
   const res = await fetch("/api/jobs", { method: "POST", body: fd });
   if (!res.ok) return showStatus(`Upload failed: ${await res.text()}`, 0, true);
@@ -336,7 +337,7 @@ function showStatus(text, frac, error = false) {
 }
 
 const STAGE_LABEL = {
-  queued: "Queued", frames: "Extracting frames", reconstruct: "VGGT reconstruction",
+  queued: "Queued", frames: "Extracting frames", reconstruct: "Reconstruction",
   train: "Training Gaussians", segment: "Tracking object", lift: "Lifting mask to 3D", done: "Done",
 };
 
@@ -407,6 +408,7 @@ async function poll() {
   const firstLoad = !state.data;
   const prevIds = new Set((state.data?.objects ?? []).map((o) => o.id));
   state.data = s.scene;
+  state.meta = s.meta ?? {};
   if (firstLoad) {
     $("empty-hint").classList.add("hidden");
     $("toolbar").classList.remove("hidden");
@@ -542,7 +544,7 @@ async function renderJobList() {
     const busy = j.state === "running" || j.state === "queued";
     const when = j.created ? new Date(j.created).toLocaleString() : new Date(j.mtime * 1000).toLocaleString();
     const what = busy ? j.state : !j.has_scene ? (j.state === "error" ? "failed" : "no scene")
-      : `${j.objects} object${j.objects === 1 ? "" : "s"}${j.train ? ` · ${j.train.trainer} ${j.train.iterations} it` : ""}`;
+      : `${j.objects} object${j.objects === 1 ? "" : "s"}${j.recon ? ` · ${modelLabel(j.recon.backend)}` : ""}${j.train ? ` · ${j.train.trainer} ${j.train.iterations} it` : ""}`;
     const thumb = document.createElement(j.thumb ? "img" : "div");
     if (j.thumb) thumb.src = j.thumb;
     const info = document.createElement("div");
@@ -615,6 +617,121 @@ $("reset-objects-btn").onclick = () => {
   postAndReload(`/api/jobs/${state.jobId}/reset`);
 };
 
+// ---------------------------------------------------------------- reconstruction model picker
+const MODEL_SHORT = { vggt: "VGGT-1B", omega: "VGGT-Ω", da3: "DA3" };
+const modelLabel = (id) => MODEL_SHORT[id] ?? id;
+
+async function loadBackends() {
+  let info;
+  try {
+    info = await (await fetch("/api/backends")).json();
+  } catch {
+    return;
+  }
+  const sel = $("backend");
+  sel.innerHTML = "";
+  for (const b of info.backends) {
+    const opt = document.createElement("option");
+    opt.value = b.id;
+    opt.textContent = b.available ? b.label : `${b.label} (unavailable)`;
+    opt.disabled = !b.available;
+    opt.title = b.reason ?? "";
+    sel.appendChild(opt);
+  }
+  const saved = localStorage.getItem("backend");
+  const ok = (id) => info.backends.some((b) => b.id === id && b.available);
+  sel.value = ok(saved) ? saved : info.default;
+  const missing = info.backends.filter((b) => !b.available);
+  $("backend-hint").textContent = missing.map((b) => `${b.label}: ${b.reason}.`).join(" ");
+  $("backend-hint").classList.toggle("hidden", !missing.length);
+}
+$("backend").onchange = (e) => localStorage.setItem("backend", e.target.value);
+
+// ---------------------------------------------------------------- saved snapshots (no GPU needed)
+function snapshotSummary(m) {
+  const when = new Date(m.saved).toLocaleString();
+  const parts = [when, `${m.frames} frames`];
+  if (m.recon) parts.push(modelLabel(m.recon.backend));
+  if (m.train) parts.push(`${m.train.trainer} ${m.train.iterations} it`);
+  if (m.depth !== "rendered") parts.push("no GPU depth");
+  return parts.join(" · ");
+}
+
+async function renderSavedList() {
+  let list;
+  try {
+    list = await (await fetch("/api/saved")).json();
+  } catch {
+    return;
+  }
+  const ul = $("saved-list");
+  ul.innerHTML = "";
+  if (!list.length) ul.innerHTML = `<li class="disabled"><small>Nothing saved yet. Open a finished scene and press Save.</small></li>`;
+  for (const m of list) {
+    const li = document.createElement("li");
+    const thumb = document.createElement(m.thumb ? "img" : "div");
+    if (m.thumb) thumb.src = m.thumb;
+    const info = document.createElement("div");
+    info.className = "info";
+    info.innerHTML = `<div></div><small></small>`;
+    info.firstChild.textContent = m.name;
+    info.lastChild.textContent = snapshotSummary(m);
+    if (m.depth !== "rendered") {
+      info.title = "Saved without GPU-rendered depth maps: object extraction on a CPU falls back to VGGT depth (less precise).";
+    }
+    li.append(thumb, info);
+    const mk = (label, title, fn) => {
+      const b = document.createElement("button");
+      b.className = "secondary";
+      b.textContent = label;
+      b.title = title;
+      b.onclick = (e) => { e.stopPropagation(); fn(); };
+      li.appendChild(b);
+    };
+    mk("✎", "Rename", async () => {
+      const name = prompt("New name:", m.name);
+      if (!name?.trim()) return;
+      const res = await fetch(`/api/saved/${m.id}`, {
+        method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }),
+      });
+      if (!res.ok) return alert(await res.text());
+      renderSavedList();
+    });
+    mk("✕", "Delete this saved scene", async () => {
+      if (!confirm(`Delete the saved scene "${m.name}"? This can't be undone.`)) return;
+      const res = await fetch(`/api/saved/${m.id}`, { method: "DELETE" });
+      if (!res.ok) return alert(await res.text());
+      renderSavedList();
+    });
+    li.onclick = async () => {
+      showStatus(`Opening "${m.name}"…`, 0);
+      const res = await fetch(`/api/saved/${m.id}/open`, { method: "POST" }).catch(() => null);
+      if (!res?.ok) return showStatus(`Open failed: ${res ? await res.text() : "server not reachable"}`, 0, true);
+      openJob((await res.json()).id);
+    };
+    ul.appendChild(li);
+  }
+}
+
+$("save-btn").onclick = async () => {
+  if (!state.jobId) return;
+  const name = prompt("Save as:", state.meta?.name ?? state.jobId);
+  if (name === null) return;
+  const btn = $("save-btn");
+  btn.disabled = true;
+  showStatus("Saving (renders depth maps on the GPU first if needed)…", 0.5);
+  const res = await fetch(`/api/jobs/${state.jobId}/save`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }),
+  }).catch(() => null);
+  btn.disabled = false;
+  if (!res?.ok) return showStatus(`Save failed: ${res ? await res.text() : "server not reachable"}`, 0, true);
+  const m = await res.json();
+  showStatus(`Saved "${m.name}"${m.depth === "rendered" ? "" : " (without GPU depth maps: no CUDA here)"}.`, 1);
+  renderSavedList();
+};
+
 // Resume a job from the URL hash (e.g. after a page reload)
+loadBackends();
+renderSavedList();
 renderJobList();
 if (location.hash.length > 1) openJob(location.hash.slice(1));

@@ -6,6 +6,8 @@ data/jobs/<id>/
     frames_proc/        frames at model resolution (shared by splats, SAM and lifting)
     recon.npz           VGGT(-Omega) output
     full.ply            all trained Gaussians (never modified after training)
+    depth_render.npy    (S, H, W) float16 depth rendered from full.ply on the GPU, so the mask -> Gaussians
+                        step gives GPU-quality results on a CPU-only machine (see precompute_depths)
     labels.npy          (N,) int: 0 = scene, k = object k
     scene.ply           Gaussians with label 0  (what the viewer shows as the room)
     objects/<k>.ply     object k, centred at its pivot
@@ -17,6 +19,10 @@ data/jobs/<id>/
 Everything except input/ and status.json is a saved result: a job folder (or an exported .zip of it)
 reopens without running VGGT, training or SAM again. `build_scene(..., reuse=True)` skips VGGT when
 recon.npz exists, so splats can be retrained with other settings on the same cameras and depth.
+
+Saved snapshots (data/saved/<id>/, see save_snapshot) hold everything up to and including training,
+but no objects: they're made on a GPU machine and opened on any machine (CPU only is fine), where SAM
+and the object extraction then run live.
 """
 
 from __future__ import annotations
@@ -32,12 +38,13 @@ from pathlib import Path
 from typing import Callable
 
 import numpy as np
+import torch
 
 from . import segment
 from .frames import IMAGE_EXTS, VIDEO_EXTS, collect_images, extract_video_frames
 from .gaussians import load_ply, save_ply
-from .lift import select_gaussians
-from .reconstruct import Recon, hires_targets, reconstruct
+from .lift import render_depths, select_gaussians
+from .reconstruct import LABELS, Recon, default_backend, hires_targets, reconstruct
 from .device import get_device, pick_trainer
 from .train_splat import feed_forward_splats, train
 
@@ -75,10 +82,12 @@ def _versions() -> dict:
     return out
 
 
-def build_scene(job: Path, num_frames: int = 20, backend: str = "omega", checkpoint: str | None = None,
+def build_scene(job: Path, num_frames: int = 20, backend: str | None = None, checkpoint: str | None = None,
                 iterations: int = 7000, trainer: str | None = None, reuse: bool = False,
                 seed: int = 0, progress: Progress = lambda *a: None) -> None:
-    """Video -> key frames -> VGGT -> trained splats.
+    """Video -> key frames -> VGGT / VGGT-Omega / Depth Anything 3 -> trained splats.
+
+    backend: "vggt", "omega" or "da3"; None picks reconstruct.default_backend().
 
     reuse=True keeps the saved key frames and VGGT output (recon.npz) if the job has them, so only
     splat training runs. Objects extracted earlier are cleared: their labels refer to the old splats.
@@ -94,9 +103,8 @@ def build_scene(job: Path, num_frames: int = 20, backend: str = "omega", checkpo
         frames = sorted((job / "frames").glob("*.jpg"))
     else:
         frames = _extract_frames(job, num_frames, progress)
-        if backend == "omega" and not Path(checkpoint or os.environ.get("VGGT_OMEGA_CKPT") or "/nonexistent").exists():
-            backend = "vggt"  # same fallback reconstruct() applies; keep the status message truthful
-        label = {"omega": "VGGT-Omega", "vggt": "VGGT-1B"}.get(backend, backend)
+        backend = backend or default_backend()
+        label = LABELS.get(backend, backend)
         progress("reconstruct", 0.0, f"running {label} on {len(frames)} frames ({get_device()})")
         t = time.time()
         shutil.rmtree(job / "frames_proc", ignore_errors=True)  # SAM2 reads every JPEG in this folder
@@ -142,8 +150,14 @@ def train_scene(job: Path, recon: Recon, frames: list[Path], iterations: int = 7
     else:
         raise ValueError(f"unknown trainer {trainer}")
     save_ply(g, job / "full.ply")
+    (job / "depth_render.npy").unlink(missing_ok=True)  # belonged to the previous full.ply
     write_cameras(job, recon)
     reset_objects(job)
+    try:
+        progress("train", 1.0, "rendering depth maps for object extraction")
+        precompute_depths(job, recon, g)
+    except Exception as e:  # noqa: BLE001 (optional: extraction renders depth itself on a GPU)
+        print(f"[train] could not precompute depth maps: {e}", flush=True)
     update_meta(job, train={"trainer": trainer, "iterations": iterations, "seed": seed,
                             "max_side": max_side if targets is not None else 0, "gaussians": len(g),
                             "seconds": round(time.time() - t, 1), "date": _now()},
@@ -194,8 +208,8 @@ def save_layout(job: Path, layout: dict) -> None:
 
 # Saved results that make up a scene. input/ (the video) is optional: it's only needed to re-extract
 # frames, and recon.npz + frames/ already allow retraining splats without it.
-_EXPORT = ["recon.npz", "frames", "frames_proc", "full.ply", "labels.npy", "scene.ply", "objects",
-           "cameras.json", "layout.json", "meta.json"]
+_EXPORT = ["recon.npz", "frames", "frames_proc", "full.ply", "depth_render.npy", "labels.npy", "scene.ply",
+           "objects", "cameras.json", "layout.json", "meta.json"]
 
 
 def export_job(job: Path, include_input: bool = False) -> Path:
@@ -248,6 +262,108 @@ def import_job(archive: Path, job: Path) -> None:
     update_meta(job, imported=_now())
 
 
+# ----------------------------------------------------------------------------- depth + saved snapshots
+
+def can_render_depths() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    try:
+        import gsplat  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def depth_pending(job: Path) -> bool:
+    """True if precompute_depths would use the GPU (so it must run on the GPU worker)."""
+    return not (job / "depth_render.npy").exists() and can_render_depths()
+
+
+def precompute_depths(job: Path, recon: Recon | None = None, g=None) -> bool:
+    """Render each frame's depth from full.ply once (gsplat, CUDA) and save it as depth_render.npy.
+
+    It depends only on the trained splats, not on any click, so it can be saved with the scene:
+    object extraction on a CPU-only machine then uses it instead of VGGT's coarser depth maps.
+    Returns whether the file exists afterwards (False on machines without CUDA + gsplat).
+    """
+    out = job / "depth_render.npy"
+    if out.exists():
+        return True
+    if not can_render_depths():
+        return False
+    recon = recon or Recon.load(job / "recon.npz")
+    g = g if g is not None else load_ply(job / "full.ply")
+    d = render_depths(g, recon).cpu().numpy().astype(np.float16)  # inf (empty pixel) survives fp16
+    torch.cuda.empty_cache()
+    tmp = job / "depth_render.tmp.npy"
+    np.save(tmp, d)
+    tmp.replace(out)
+    return True
+
+
+# What a snapshot keeps: everything up to and including training. Objects, labels, scene.ply and the
+# layout are left out (object extraction is what runs live); input/ (the video) isn't needed either.
+_SNAPSHOT = ["recon.npz", "frames", "frames_proc", "full.ply", "depth_render.npy", "cameras.json", "meta.json"]
+
+
+def read_manifest(saved: Path) -> dict | None:
+    try:
+        return json.loads((saved / "saved.json").read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def save_snapshot(job: Path, dest: Path, name: str) -> dict:
+    """Copy the job's pipeline outputs (VGGT result, trained splats, rendered depth) into `dest` and
+    write dest/saved.json describing them. Run on the GPU worker if depth_pending(job)."""
+    if not has_scene(job):
+        raise ValueError("scene not built yet")
+    rendered = precompute_depths(job)
+    dest.mkdir(parents=True)
+    try:
+        for e in _SNAPSHOT:
+            p = job / e
+            if p.is_dir():
+                shutil.copytree(p, dest / e)
+            elif p.exists():
+                shutil.copy2(p, dest / e)
+        cams = json.loads((dest / "cameras.json").read_text())
+        cams["objects"] = []
+        (dest / "cameras.json").write_text(json.dumps(cams))
+        meta = read_meta(job)
+        manifest = {
+            "name": name, "saved": _now(), "source_job": job.name,
+            "frames": len(cams["frames"]), "width": cams["width"], "height": cams["height"],
+            "depth": "rendered" if rendered else "vggt",
+            "recon": meta.get("recon"), "train": meta.get("train"), "versions": meta.get("versions"),
+            "files": sorted(e for e in _SNAPSHOT if (dest / e).exists()),
+        }
+        (dest / "saved.json").write_text(json.dumps(manifest, indent=1))  # written last: marks it complete
+    except BaseException:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
+    return manifest
+
+
+def open_snapshot(saved: Path, job: Path) -> None:
+    """Make a fresh working job from a snapshot. The snapshot itself is never modified, so the same
+    starting point can be opened again for every demo. Needs no GPU."""
+    manifest = read_manifest(saved)
+    if manifest is None:
+        raise ValueError("not a saved scene (saved.json missing or unreadable)")
+    job.mkdir(parents=True)
+    for e in _SNAPSHOT:
+        p = saved / e
+        if p.is_dir():
+            shutil.copytree(p, job / e)
+        elif p.exists():
+            shutil.copy2(p, job / e)
+    recon = Recon.load(job / "recon.npz")
+    write_proc_frames(job, recon)
+    reset_objects(job)  # labels.npy + scene.ply from full.ply, no objects
+    update_meta(job, name=manifest.get("name") or saved.name, created=_now(), opened_from=saved.name)
+
+
 def has_scene(job: Path) -> bool:
     return all((job / f).exists() for f in ("recon.npz", "full.ply", "cameras.json"))
 
@@ -267,7 +383,9 @@ def extract_object(job: Path, frame: int, points, labels, progress: Progress = l
     recon = Recon.load(job / "recon.npz")
     g = load_ply(job / "full.ply")
     lbl = np.load(job / "labels.npy")
-    sel = select_gaussians(g, recon, masks, exclude=lbl > 0)
+    depth_file = job / "depth_render.npy"
+    sel = select_gaussians(g, recon, masks, exclude=lbl > 0,
+                           rendered_depths=np.load(depth_file) if depth_file.exists() else None)
     if sel.sum() < 50:
         raise RuntimeError(f"Only {int(sel.sum())} Gaussians matched the mask; try clicking again "
                            "or adding more points.")

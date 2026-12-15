@@ -19,9 +19,10 @@ click ─► SAM2 (preview on 1 frame) ─► SAM2 video propagation (masks in a
 | Path | What |
 |---|---|
 | `backend/pipeline/frames.py` | sample the sharpest frame in each time window of the video |
-| `backend/pipeline/reconstruct.py` | VGGT-Ω (or VGGT fallback) → cameras, depth, confidence |
+| `backend/pipeline/reconstruct.py` | VGGT-1B, VGGT-Ω or Depth Anything 3 → cameras, depth, confidence |
 | `backend/pipeline/train_splat.py` | initialise Gaussians from VGGT's points, optimise with gsplat (CUDA) |
 | `backend/pipeline/opensplat.py` | alternative trainer for Apple Silicon: exports to nerfstudio format, runs OpenSplat (Metal) |
+| `backend/third_party/` | bundled code of VGGT-Ω and Depth Anything 3 (unmodified copies, see its README) |
 | `backend/pipeline/device.py` | picks the device (CUDA → MPS → CPU) and the splat trainer |
 | `backend/pipeline/segment.py` | SAM 2.1-tiny preview + video propagation |
 | `backend/pipeline/lift.py` | 2D masks → set of Gaussians (multi-view voting, depth test) |
@@ -41,18 +42,28 @@ pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
 # Note: `pip install sam2` (PyPI) is an old upload. Always install from the GitHub URL in requirements.txt.
 SAM2_BUILD_CUDA=0 pip install --no-build-isolation -r backend/requirements.txt
 
-# Original VGGT: open weights, downloaded automatically on first run. This is the default
-# whenever no VGGT-Omega checkpoint is configured.
+# Original VGGT-1B: open weights, downloaded automatically on first run.
 pip install git+https://github.com/facebookresearch/vggt.git
 
-# Optional: VGGT-Omega (gated, approved by hand). Request access at huggingface.co/facebook/VGGT-Omega
+# VGGT-Omega and Depth Anything 3: their code is bundled in backend/third_party/ (see the README there),
+# so there's nothing to clone. DA3 needs a few extra packages to import:
+pip install addict imageio "moviepy==1.0.3" pycolmap trimesh typer evo
+
+# VGGT-Omega weights (gated, approved by hand). Request access at huggingface.co/facebook/VGGT-Omega
 # with a Hugging Face account. Once approved:
-git clone https://github.com/facebookresearch/vggt-omega.git ../vggt-omega
-pip install -r ../vggt-omega/requirements.txt && pip install -e ../vggt-omega
 hf auth login     # paste a read token from huggingface.co/settings/tokens
-hf download facebook/VGGT-Omega vggt_omega_1b_512.pt --local-dir checkpoints
-export VGGT_OMEGA_CKPT=$PWD/checkpoints/vggt_omega_1b_512.pt
+hf download facebook/VGGT-Omega vggt_omega_1b_512.pt --local-dir checkpoints/vggt-omega
+# Found automatically in checkpoints/vggt-omega/ or as vggt_omega*.pt in the repo root, or set
+# VGGT_OMEGA_CKPT. The input resolution comes from the file name (_416_ -> 416, _512 -> 512).
+
+# Depth Anything 3 weights (depth-anything/DA3-LARGE-1.1) download on first use, or put config.json +
+# .safetensors in checkpoints/da3/ (e.g. DA3-GIANT), or set DA3_MODEL to a folder or Hugging Face id.
 ```
+
+**Choosing the model.** The upload form has a *Model* dropdown (VGGT-1B, VGGT-Ω, Depth Anything 3).
+Models that can't run on the server are greyed out, with the reason below the dropdown. The default is
+`RECON_BACKEND` (`vggt`, `omega` or `da3`) if it can run, else the first available of VGGT-Ω, VGGT-1B, DA3.
+The model used is stored in `meta.json` and shown in the scene lists.
 
 `gsplat` compiles its CUDA kernels the first time it runs, so you need a CUDA toolkit (`nvcc`) that matches your PyTorch build.
 Each parallel compiler process can use 2–3 GB of RAM, and by default the build starts one per CPU thread,
@@ -72,7 +83,7 @@ If a build is ever interrupted, delete `~/.cache/torch_extensions/*/gsplat_cuda`
 
 ```bash
 cd backend
-uvicorn server:app --host 0.0.0.0 --port 8000     # RECON_BACKEND=vggt to use the fallback
+uvicorn server:app --host 0.0.0.0 --port 8000     # RECON_BACKEND=vggt|omega|da3 sets the default model
 # open http://localhost:8000
 ```
 
@@ -92,14 +103,32 @@ training or SAM again:
 |---|---|
 | `recon.npz`, `frames/`, `frames_proc/` | VGGT: cameras, depth, confidence, and the frames it saw |
 | `full.ply` | splat training (never changed afterwards) |
+| `depth_render.npy` | depth of every frame rendered from `full.ply` on the GPU, right after training (used by object extraction) |
 | `labels.npy`, `scene.ply`, `objects/<k>.ply`, `cameras.json` | object extraction |
 | `layout.json` | where you moved, rotated, scaled or copied the objects (saved automatically) |
 | `meta.json` | name, settings, seed, timings, library versions |
 
-- **Reopen:** the *Saved scenes* list in the sidebar (or `http://localhost:8000/#<id>`). Objects come back where you left them, and you can keep extracting more.
+- **Reopen:** the *Recent scenes* list in the sidebar (or `http://localhost:8000/#<id>`). Objects come back where you left them, and you can keep extracting more.
 - **Export / import:** *Export .zip* downloads the results (not the video). *Import scene* opens them on any machine running the app, e.g. build on the cluster and edit on a laptop. A zip that has only `recon.npz` gets its splats trained on import.
 - **Retrain splats:** trains again from the saved `recon.npz` with the iterations chosen in the form, without VGGT inference. Training is seeded (`seed` in `meta.json`), but gsplat's GPU backward pass is not bit-exact, so two runs come out close but not identical. That's why `full.ply` itself is what gets saved.
 - **Clear all objects:** puts every object back into the room.
+
+### Live demo without a GPU (*Save* → *Saved*)
+
+*Save* (under the open scene) copies everything the GPU produced into `data/saved/<id>/`
+(`SAVED_DIR` to change it): `recon.npz`, `frames/`, `frames_proc/`, `full.ply`, `cameras.json`,
+`meta.json` and `depth_render.npy`, plus a `saved.json` manifest (name, date, settings). Extracted
+objects are **not** saved: SAM and the extraction are what you run live.
+
+Clicking an entry in the *Saved* list opens a fresh working copy of it, which needs no GPU. The saved
+version never changes, so you can reopen it for every demo. To present on a laptop without CUDA, copy
+the `data/saved/<id>/` folder to that laptop's `data/saved/`, start the server there and open the entry.
+SAM 2.1-tiny then runs on the CPU (or MPS). On the CPU, extracting an object from 20 frames takes about 3 minutes.
+
+The occlusion test in the mask → Gaussians step uses `depth_render.npy`, so a CPU extraction selects the
+same Gaussians as a GPU one (IoU 0.998 in our test). Without that file the CPU falls back to VGGT's depth
+maps, which gave IoU 0.45. Scenes trained before this file existed get it rendered when you press *Save*
+on the GPU machine. An entry marked "no GPU depth" was saved on a machine without CUDA.
 
 Command line:
 

@@ -1,4 +1,10 @@
-"""Feed-forward reconstruction with VGGT-Omega (default) or VGGT (fallback).
+"""Feed-forward reconstruction: cameras + depth for every key frame, from one of three models.
+
+    vggt   VGGT-1B           pip install git+https://github.com/facebookresearch/vggt.git (weights download)
+    omega  VGGT-Omega        code bundled in backend/third_party/, plus the gated .pt (see find_omega_checkpoint)
+    da3    Depth Anything 3  code bundled in backend/third_party/; weights download, or checkpoints/da3/
+
+available_backends() says which of them this machine can run, and why not.
 
 Output (saved as recon.npz and the processed frames as JPEGs):
     images      (S, H, W, 3) uint8   - frames exactly as the model saw them
@@ -14,7 +20,10 @@ so pixels, masks and cameras always line up.
 from __future__ import annotations
 
 import gc
+import importlib.util
+import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -23,6 +32,80 @@ import torch
 from PIL import Image
 
 from .device import autocast_bf16, get_device
+
+REPO = Path(__file__).resolve().parents[2]
+CHECKPOINTS = Path(os.environ.get("CHECKPOINTS_DIR", REPO / "checkpoints"))
+LABELS = {"omega": "VGGT-Omega", "vggt": "VGGT-1B", "da3": "Depth Anything 3"}
+DA3_DEFAULT = "depth-anything/DA3-LARGE-1.1"  # Hugging Face id, downloaded on first use
+
+
+def find_omega_checkpoint(checkpoint: str | None = None) -> str | None:
+    """The VGGT-Omega .pt to use: the argument, else $VGGT_OMEGA_CKPT, else the only .pt in
+    checkpoints/vggt-omega/, else a vggt_omega*.pt in the repo root. None if there's none."""
+    for cand in (checkpoint, os.environ.get("VGGT_OMEGA_CKPT")):
+        if cand:
+            return cand if Path(cand).is_file() else None
+    found = sorted((CHECKPOINTS / "vggt-omega").glob("*.pt")) or sorted(REPO.glob("vggt_omega*.pt"))
+    return str(found[0]) if found else None
+
+
+def omega_resolution(checkpoint: str) -> int:
+    """Input resolution the checkpoint was trained at: 416 for vggt_omega_1b_416_reproduce.pt, 512 for
+    vggt_omega_1b_512.pt (also the default). $VGGT_OMEGA_RES overrides."""
+    if os.environ.get("VGGT_OMEGA_RES"):
+        return int(os.environ["VGGT_OMEGA_RES"])
+    m = re.search(r"_(416|512)(?:_|\.|$)", Path(checkpoint).name)
+    return int(m.group(1)) if m else 512
+
+
+def da3_weights() -> str:
+    """$DA3_MODEL (a folder or a Hugging Face id), else checkpoints/da3/ if it holds weights, else DA3_DEFAULT."""
+    if os.environ.get("DA3_MODEL"):
+        return os.environ["DA3_MODEL"]
+    local = CHECKPOINTS / "da3"
+    if local.is_dir() and any(local.glob("*.safetensors")):
+        return str(local)
+    return DA3_DEFAULT
+
+
+def _has_module(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def available_backends() -> dict[str, dict]:
+    """{name: {"label", "available", "reason"}} for every backend, in the order the UI lists them."""
+    out = {}
+    ok = _has_module("vggt")
+    out["vggt"] = {"label": LABELS["vggt"], "available": ok,
+                   "reason": None if ok else "vggt package not installed"}
+    ckpt = find_omega_checkpoint()
+    if not _has_module("vggt_omega"):
+        reason = "vggt_omega package not installed"
+    elif not ckpt:
+        reason = "checkpoint not found (set VGGT_OMEGA_CKPT or put the .pt in checkpoints/vggt-omega/)"
+    else:
+        reason = None
+    label = LABELS["omega"] + (f" ({omega_resolution(ckpt)})" if ckpt else "")
+    out["omega"] = {"label": label, "available": reason is None, "reason": reason}
+    ok = _has_module("depth_anything_3")
+    w = da3_weights()
+    name = w.rsplit("/", 1)[-1] if not Path(w).exists() else Path(w).name
+    out["da3"] = {"label": f"{LABELS['da3']} ({name})", "available": ok,
+                  "reason": None if ok else "depth_anything_3 package not installed"}
+    return out
+
+
+def default_backend() -> str:
+    """$RECON_BACKEND if it can run here, else the first available of omega, vggt, da3."""
+    avail = available_backends()
+    pref = os.environ.get("RECON_BACKEND")
+    for b in ([pref] if pref else []) + ["omega", "vggt", "da3"]:
+        if avail.get(b, {}).get("available"):
+            return b
+    return pref or "vggt"
 
 
 @dataclass
@@ -161,30 +244,14 @@ def _load_images_long_side(frame_paths: list[Path], long_side: int = 518, patch:
     return torch.stack(imgs)
 
 
-def unrotate_recon(r: Recon) -> Recon:
-    """Map a reconstruction of frames rotated 90° counter-clockwise (portrait -> landscape) back to the
-    upright portrait frames.
-
-    VGGT was trained on landscape images. Given portrait input it predicts the same field of view
-    for both axes, so fx/fy comes out as W/H (~0.57) and the scene is stretched ~1.76x horizontally.
-    So we run it on sideways frames and convert the result exactly. With L = rot90_ccw(P):
-        x_L = y_P,  y_L = W_P - x_P
-    =>  fx_P = fy_L,  fy_P = fx_L,  cx_P = W_P - cy_L,  cy_P = cx_L
-        camera axes: X_P = -Y_L, Y_P = X_L, Z_P = Z_L   (R_P = M R_L, t_P = M t_L)
-    """
-    M = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]], np.float32)
-    S, H_l, W_l = r.depth.shape
-    W_p = H_l
-    K = np.zeros_like(r.intrinsics)
-    K[:, 0, 0] = r.intrinsics[:, 1, 1]
-    K[:, 1, 1] = r.intrinsics[:, 0, 0]
-    K[:, 0, 2] = W_p - r.intrinsics[:, 1, 2]
-    K[:, 1, 2] = r.intrinsics[:, 0, 2]
-    K[:, 2, 2] = 1
-    E = np.einsum("ij,sjk->sik", M, r.extrinsics).astype(np.float32)
-    rot = lambda a: np.ascontiguousarray(np.rot90(a, k=-1, axes=(1, 2)))  # undo the CCW turn
-    return Recon(images=rot(r.images), extrinsics=E, intrinsics=K.astype(np.float32),
-                 depth=rot(r.depth), conf=rot(r.conf))
+def crop_padded_recon(r: Recon, pad: int, width: int) -> Recon:
+    """Undo horizontal padding: keep columns [pad, pad + width) and shift the principal point.
+    Focal lengths and camera poses are unaffected by padding."""
+    K = r.intrinsics.copy()
+    K[:, 0, 2] -= pad
+    sl = (slice(None), slice(None), slice(pad, pad + width))
+    c = lambda a: np.ascontiguousarray(a[sl])
+    return Recon(images=c(r.images), extrinsics=r.extrinsics, intrinsics=K, depth=c(r.depth), conf=c(r.conf))
 
 
 @torch.no_grad()
@@ -203,9 +270,16 @@ def run_vggt(frame_paths: list[Path], bf16_backbone: bool = True) -> Recon:
     model.to(device)
 
     images = _load_images_long_side(frame_paths)
-    portrait = images.shape[-2] > images.shape[-1]
-    if portrait:  # VGGT only handles landscape well: run on sideways frames, convert back afterwards
-        images = torch.rot90(images, k=1, dims=(-2, -1))
+    S, _, H, W = images.shape
+    pad = (H - W) // 2 if H > W else 0
+    if pad:
+        # Portrait: VGGT predicts a wrong (equal-FoV) focal length for tall images, so pad them to a square
+        # with white, as VGGT's own "pad" loader does, and crop the outputs back afterwards.
+        # We compared upright, rotated-to-landscape and padded on real portrait videos. Padding gave the
+        # correct fx/fy, the best agreement between neighbouring frames, and an upright world frame.
+        square = torch.ones(S, 3, H, H)
+        square[:, :, :, pad:pad + W] = images
+        images = square
     images = images.to(device)
     with torch.inference_mode(), autocast_bf16(device, bf16):
         preds = model(images)
@@ -217,27 +291,85 @@ def run_vggt(frame_paths: list[Path], bf16_backbone: bool = True) -> Recon:
         depth=_to_shw(preds["depth"]).astype(np.float32),
         conf=_to_shw(preds["depth_conf"]).astype(np.float32),
     )
-    if portrait:
-        recon = unrotate_recon(recon)
+    if pad:
+        recon = crop_padded_recon(recon, pad, W)
     del model, preds, images
     _free_gpu()
     return recon
 
 
+_MEAN = np.array([0.485, 0.456, 0.406], np.float32)
+_STD = np.array([0.229, 0.224, 0.225], np.float32)
+
+
+@torch.no_grad()
+def run_da3(frame_paths: list[Path], weights: str | None = None, process_res: int = 504,
+            ref_view_strategy: str = "saddle_balanced") -> Recon:
+    """Depth Anything 3 (https://github.com/ByteDance-Seed/Depth-Anything-3), same as
+    comparison/models/da3.py. The code is bundled in backend/third_party/ (see the README there for the
+    few extra pip packages it needs).
+
+    Weights: $DA3_MODEL, else checkpoints/da3/ (config.json + one .safetensors; "model_name" in the
+    config picks the network, e.g. da3-giant), else depth-anything/DA3-LARGE-1.1 from Hugging Face.
+    With 3+ frames DA3 picks its own reference view internally; outputs come back in input order.
+    """
+    from depth_anything_3.api import DepthAnything3
+
+    weights = weights or da3_weights()
+    if Path(weights).is_dir():
+        # Like from_pretrained, but any file name: build the network named in config.json, then load the
+        # safetensors strictly. Tied weights are stored once; the file's metadata maps each dropped name
+        # to the stored one, so put those back first.
+        from safetensors import safe_open
+        from safetensors.torch import load_file
+        files = sorted(Path(weights).glob("*.safetensors"))
+        cfg = Path(weights) / "config.json"
+        if len(files) != 1 or not cfg.exists():
+            raise FileNotFoundError(f"{weights}: need config.json and exactly one .safetensors file")
+        api = DepthAnything3(model_name=json.loads(cfg.read_text())["model_name"])
+        sd = load_file(str(files[0]))
+        with safe_open(str(files[0]), "pt") as f:
+            aliases = f.metadata() or {}
+        sd.update({a: sd[o] for a, o in aliases.items() if a not in sd and o in sd})
+        api.load_state_dict(sd, strict=True)
+    else:
+        api = DepthAnything3.from_pretrained(weights)
+    device = get_device()
+    api = api.to(device).eval()
+
+    # DA3's own preprocessing: longest side -> process_res, sides multiples of 14, ImageNet normalisation
+    imgs, _, _ = api.input_processor([str(p) for p in frame_paths], None, None, process_res, "upper_bound_resize")
+    with torch.inference_mode():
+        raw = api.forward(imgs.to(device)[None].float(), None, None, [], False, False, ref_view_strategy)
+        pred = api.output_processor(raw)
+    rgb = imgs.permute(0, 2, 3, 1).cpu().numpy() * _STD + _MEAN
+    extr = np.asarray(pred.extrinsics)
+    recon = Recon(
+        images=(np.clip(rgb, 0, 1) * 255).round().astype(np.uint8),
+        extrinsics=np.ascontiguousarray(extr[:, :3, :4]).astype(np.float32),
+        intrinsics=np.asarray(pred.intrinsics, np.float32),
+        depth=np.asarray(pred.depth, np.float32),
+        conf=np.asarray(pred.conf if pred.conf is not None else np.ones_like(pred.depth), np.float32),
+    )
+    del api, raw, pred, imgs
+    _free_gpu()
+    return recon
+
+
 def reconstruct(frame_paths: list[Path], out_dir: Path, backend: str = "omega",
-                checkpoint: str | None = None, resolution: int = 512) -> Recon:
+                checkpoint: str | None = None, resolution: int | None = None) -> Recon:
     out_dir.mkdir(parents=True, exist_ok=True)
     if backend == "omega":
-        checkpoint = checkpoint or os.environ.get("VGGT_OMEGA_CKPT")
-        if not checkpoint or not Path(checkpoint).exists():
-            print("[reconstruct] VGGT-Omega checkpoint not found (set VGGT_OMEGA_CKPT); "
-                  "falling back to the open facebook/VGGT-1B model.", flush=True)
-            backend = "vggt"
-        else:
-            recon = run_vggt_omega(frame_paths, checkpoint, resolution)
-    if backend == "vggt":
+        ckpt = find_omega_checkpoint(checkpoint)
+        if not ckpt:
+            raise FileNotFoundError("VGGT-Omega checkpoint not found: set VGGT_OMEGA_CKPT or put the .pt "
+                                    "in checkpoints/vggt-omega/")
+        recon = run_vggt_omega(frame_paths, ckpt, resolution or omega_resolution(ckpt))
+    elif backend == "vggt":
         recon = run_vggt(frame_paths)
-    elif backend != "omega":
+    elif backend == "da3":
+        recon = run_da3(frame_paths)
+    else:
         raise ValueError(f"unknown backend {backend}")
 
     recon.save(out_dir / "recon.npz")
